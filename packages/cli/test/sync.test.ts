@@ -5,9 +5,11 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, rmSync, readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdirSync, rmSync, readFileSync, readdirSync, statSync, existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+
+const baseTmp = realpathSync.native(tmpdir());
 import { createHash, randomFillSync } from 'node:crypto';
 import net from 'node:net';
 
@@ -74,7 +76,7 @@ function scanDir(root: string): { relativePath: string; absolutePath: string; si
 // ─── Unit tests ───────────────────────────────────────────
 
 test('sync: resolveConflict rename-new does not overwrite existing file', () => {
-  const tmp = join(tmpdir(), `nt-conflict-${Date.now()}`);
+  const tmp = join(baseTmp, `nt-conflict-${Date.now()}`);
   mkdirSync(tmp, { recursive: true });
   const existing = join(tmp, 'data.txt');
   writeFileSync(existing, 'original');
@@ -106,7 +108,7 @@ test('sync: resolveConflict rename-new does not overwrite existing file', () => 
 });
 
 test('sync: planIncrementalSync detects only changed files', async () => {
-  const tmp = join(tmpdir(), `nt-incremental-${Date.now()}`);
+  const tmp = join(baseTmp, `nt-incremental-${Date.now()}`);
   mkdirSync(tmp, { recursive: true });
 
   const files: { relativePath: string; absolutePath: string; size: number }[] = [];
@@ -148,7 +150,7 @@ test('sync: planIncrementalSync detects only changed files', async () => {
 });
 
 test('sync: resume state save/load/delete round-trip', () => {
-  const tmp = join(tmpdir(), `nt-resume-${Date.now()}`);
+  const tmp = join(baseTmp, `nt-resume-${Date.now()}`);
   mkdirSync(tmp, { recursive: true });
   const taskId = 'AQIDBAUGBwgJCgsMDQ4PEA';
   const missingTaskId = 'AgMEBQYHCAkKCwwNDg8QEQ';
@@ -190,7 +192,7 @@ test('sync: resume state save/load/delete round-trip', () => {
 });
 
 test('sync: computeQuickHash and computeFullHash produce consistent results', async () => {
-  const tmp = join(tmpdir(), `nt-hash-${Date.now()}`);
+  const tmp = join(baseTmp, `nt-hash-${Date.now()}`);
   mkdirSync(tmp, { recursive: true });
   const filePath = join(tmp, 'test.bin');
   const content = Buffer.alloc(2048, 0x42);
@@ -222,7 +224,7 @@ test('e2e: sync 10 small files with correct SHA-256 for each', async () => {
   const sender = createTestDevice();
   const receiver = createTestDevice();
 
-  const tmpBase = join(tmpdir(), `nt-sync-e2e-${Date.now()}`);
+  const tmpBase = join(baseTmp, `nt-sync-e2e-${Date.now()}`);
   const sendDir = join(tmpBase, 'send');
   const recvDir = join(tmpBase, 'recv');
   mkdirSync(sendDir, { recursive: true });

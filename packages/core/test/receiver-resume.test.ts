@@ -14,10 +14,6 @@ import {
   SOURCE_MAPPING_STATUS,
   saveResumeState,
   loadResumeState,
-  WireFrameDecoder,
-  TYPE_TRANSFER_RESUME,
-  decodeTransferMessage,
-  verifyTransferMessage,
   planReceiveTargets,
   DEFAULT_CHUNK_SIZE,
   type TransferJob,
@@ -48,7 +44,7 @@ function generateKeyPems() {
 
 describe('v2 receiver resume & cleanup', () => {
   it('emits non-zero TRANSFER_RESUME checkpoint from resumeStateDir and completes transfer', async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nt-v2-resume-'));
+    const tmp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'nt-v2-resume-'));
     const srcDir = path.join(tmp, 'src');
     const recvDir = path.join(tmp, 'recv');
     const resumeDir = path.join(tmp, 'resume');

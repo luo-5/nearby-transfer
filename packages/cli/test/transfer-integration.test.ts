@@ -5,9 +5,11 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
+import { writeFileSync, mkdirSync, rmSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+
+const baseTmp = realpathSync.native(tmpdir());
 import { createHash, randomFillSync } from 'node:crypto';
 import net from 'node:net';
 
@@ -53,7 +55,7 @@ function createTestDevice(name: string): TestDevice {
 // ─── Unit tests ───────────────────────────────────────────
 
 test('unit: buildTransferSourceManifest builds a valid manifest from files', async () => {
-  const tempDir = join(tmpdir(), `nt-unit-manifest-${Date.now()}`);
+  const tempDir = join(baseTmp, `nt-unit-manifest-${Date.now()}`);
   mkdirSync(tempDir, { recursive: true });
   const filePath = join(tempDir, 'test.txt');
   const content = 'hello manifest test';
@@ -106,7 +108,7 @@ test('unit: job constants are correct for outgoing transfers', () => {
 });
 
 test('unit: multiple files produce correct manifest with total counts', async () => {
-  const tempDir = join(tmpdir(), `nt-unit-multi-${Date.now()}`);
+  const tempDir = join(baseTmp, `nt-unit-multi-${Date.now()}`);
   mkdirSync(tempDir, { recursive: true });
   const file1 = join(tempDir, 'a.txt');
   const file2 = join(tempDir, 'b.txt');
@@ -130,7 +132,7 @@ test('unit: multiple files produce correct manifest with total counts', async ()
 });
 
 test('unit: createTransferReceiver input validation rejects bad parameters', async () => {
-  const tempDir = join(tmpdir(), `nt-unit-recv-${Date.now()}`);
+  const tempDir = join(baseTmp, `nt-unit-recv-${Date.now()}`);
   mkdirSync(tempDir, { recursive: true });
   const device = createTestDevice('test');
 
@@ -179,7 +181,7 @@ test('e2e: sender → receiver transfers a 256 KB file with correct SHA-256', as
   const sender = createTestDevice('sender');
   const receiver = createTestDevice('receiver');
 
-  const tmpBase = join(tmpdir(), `nt-e2e-${Date.now()}`);
+  const tmpBase = join(baseTmp, `nt-e2e-${Date.now()}`);
   const sendDir = join(tmpBase, 'send');
   const recvDir = join(tmpBase, 'recv');
   mkdirSync(sendDir, { recursive: true });
@@ -283,7 +285,7 @@ test('e2e: multiple files transfer with correct sizes and hashes', async () => {
   const sender = createTestDevice('sender');
   const receiver = createTestDevice('receiver');
 
-  const tmpBase = join(tmpdir(), `nt-e2e-multi-${Date.now()}`);
+  const tmpBase = join(baseTmp, `nt-e2e-multi-${Date.now()}`);
   const sendDir = join(tmpBase, 'send');
   const recvDir = join(tmpBase, 'recv');
   mkdirSync(sendDir, { recursive: true });

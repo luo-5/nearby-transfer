@@ -7,6 +7,7 @@ const os = require('node:os');
 const net = require('node:net');
 const https = require('node:https');
 const { DesktopLibraryService } = require('../src/v2/desktop-library-service');
+const certManager = require('../src/v2/cert-manager');
 
 class MutablePeerStore {
   constructor(peers = {}) {
@@ -17,9 +18,9 @@ class MutablePeerStore {
   }
 }
 
-function httpsReq(options, body = null) {
+function httpsReq(options, body = null, ca = undefined) {
   return new Promise((resolve, reject) => {
-    const req = https.request({ ...options, rejectUnauthorized: false }, (res) => {
+    const req = https.request({ ...options, ...(ca ? { ca } : {}) }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => resolve({
@@ -75,6 +76,7 @@ async function main() {
 
   const port = await service.start(0);
   assert.ok(port > 0);
+  const { cert: serverCertPem } = certManager.getOrCreateCert();
   const token = service.createSessionToken('peer-rw');
 
   try {
@@ -82,7 +84,7 @@ async function main() {
     const sharesRes = await httpsReq({
       hostname: '127.0.0.1', port, path: '/api/shares', method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
-    });
+    }, null, serverCertPem);
     assert.equal(sharesRes.statusCode, 200);
     assert.equal(sharesRes.body.includes(shareDir), false, '/api/shares must not expose localPath');
 
@@ -90,7 +92,7 @@ async function main() {
     const dotRes = await httpsReq({
       hostname: '127.0.0.1', port, path: '/webdav/default-share/notes..txt', method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
-    });
+    }, null, serverCertPem);
     assert.equal(dotRes.statusCode, 200);
     assert.equal(dotRes.body, 'double-dot-name');
 
@@ -98,7 +100,7 @@ async function main() {
     const delRoot = await httpsReq({
       hostname: '127.0.0.1', port, path: '/webdav/default-share/', method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` },
-    });
+    }, null, serverCertPem);
     assert.equal(delRoot.statusCode, 403);
     assert.equal(fs.existsSync(shareDir), true);
 
@@ -110,14 +112,14 @@ async function main() {
         Authorization: `Bearer ${token}`,
         Destination: `https://127.0.0.1:${port}/webdav/default-share/dir/sub/`,
       },
-    });
+    }, null, serverCertPem);
     assert.equal(selfCopy.statusCode, 403);
 
     // 6. Malformed Destination header returns 400 instead of crashing.
     const badDest = await httpsReq({
       hostname: '127.0.0.1', port, path: '/webdav/default-share/hello.txt', method: 'COPY',
       headers: { Authorization: `Bearer ${token}`, Destination: 'http://[invalid' },
-    });
+    }, null, serverCertPem);
     assert.equal(badDest.statusCode, 400);
 
     // 7. Dangling symlink outside share is rejected if symlink supported.
@@ -125,7 +127,7 @@ async function main() {
       const symRes = await httpsReq({
         hostname: '127.0.0.1', port, path: '/webdav/default-share/dangling-link', method: 'PUT',
         headers: { Authorization: `Bearer ${token}`, 'Content-Length': 3 },
-      }, 'abc');
+      }, 'abc', serverCertPem);
       assert.ok(symRes.statusCode === 403 || symRes.statusCode === 400, `Expected 403/400 for dangling symlink, got ${symRes.statusCode}`);
     }
 
@@ -133,14 +135,14 @@ async function main() {
     const rangeRes = await httpsReq({
       hostname: '127.0.0.1', port, path: '/webdav/default-share/hello.txt', method: 'GET',
       headers: { Authorization: `Bearer ${token}`, Range: 'bytes=-4' },
-    });
+    }, null, serverCertPem);
     assert.equal(rangeRes.statusCode, 206);
     assert.equal(rangeRes.body, '6789');
 
     // 9. addShare broadcasts proper two-argument SSE event; active SSE does not deadlock stop().
     let sseData = '';
     const sseReq = https.request({
-      hostname: '127.0.0.1', port, path: '/api/events', method: 'GET', rejectUnauthorized: false,
+      hostname: '127.0.0.1', port, path: '/api/events', method: 'GET', ca: serverCertPem,
       headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
     });
     await new Promise((resolve, reject) => {
@@ -166,7 +168,7 @@ async function main() {
     const downgradedPut = await httpsReq({
       hostname: '127.0.0.1', port, path: '/webdav/default-share/denied.txt', method: 'PUT',
       headers: { Authorization: `Bearer ${token}`, 'Content-Length': 2 },
-    }, 'hi');
+    }, 'hi', serverCertPem);
     assert.equal(downgradedPut.statusCode, 403);
 
     // 11. stop() completes rapidly even while SSE client is open.

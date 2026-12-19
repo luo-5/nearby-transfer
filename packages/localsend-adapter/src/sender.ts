@@ -5,10 +5,12 @@
 
 import http from 'node:http';
 import https from 'node:https';
-import { createReadStream, openSync, readSync, closeSync, statSync } from 'node:fs';
+import { createReadStream, openSync, fstatSync, readSync, closeSync } from 'node:fs';
+import { open as openFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
-import type { PeerCertificate } from 'node:tls';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import tls from 'node:tls';
+import type { Duplex } from 'node:stream';
 import { Buffer } from 'node:buffer';
 import {
   LOCALSEND_API_PREFIX,
@@ -101,38 +103,49 @@ export async function sendFiles(opts: SendOptions): Promise<SendResult> {
   return { sessionId, filesSent };
 }
 
-/** Build a SendFileSpec from a local file path using streaming SHA-256. */
+/** Build a SendFileSpec from a local file path using a single file handle (no TOCTOU). */
 export async function buildFileSpecAsync(filePath: string, id?: string): Promise<SendFileSpec> {
-  const stat = statSync(filePath);
   const fileName = basename(filePath);
   const hash = createHash('sha256');
-  await new Promise<void>((resolveHash, rejectHash) => {
-    const stream = createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => resolveHash());
-    stream.on('error', rejectHash);
-  });
+  const fh = await openFile(filePath, 'r');
+  let size = 0;
+  try {
+    const stat = await fh.stat();
+    size = stat.size;
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let offset = 0;
+    while (offset < size) {
+      const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, size - offset), offset);
+      if (bytesRead <= 0) break;
+      hash.update(buf.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+  } finally {
+    await fh.close();
+  }
   return {
     id: id ?? randomUUID(),
     fileName,
     filePath,
-    size: stat.size,
+    size,
     sha256: hash.digest('hex'),
     fileType: 'file',
   };
 }
 
-/** Build a SendFileSpec synchronously using bounded 64 KiB chunk reads for SHA-256. */
+/** Build a SendFileSpec synchronously using a single file descriptor (no TOCTOU). */
 export function buildFileSpec(filePath: string, id?: string): SendFileSpec {
-  const stat = statSync(filePath);
   const fileName = basename(filePath);
   const hash = createHash('sha256');
   const fd = openSync(filePath, 'r');
+  let size = 0;
   try {
+    const stat = fstatSync(fd);
+    size = stat.size;
     const buf = Buffer.allocUnsafe(64 * 1024);
     let offset = 0;
-    while (offset < stat.size) {
-      const read = readSync(fd, buf, 0, Math.min(buf.length, stat.size - offset), offset);
+    while (offset < size) {
+      const read = readSync(fd, buf, 0, Math.min(buf.length, size - offset), offset);
       if (read <= 0) break;
       hash.update(buf.subarray(0, read));
       offset += read;
@@ -144,7 +157,7 @@ export function buildFileSpec(filePath: string, id?: string): SendFileSpec {
     id: id ?? randomUUID(),
     fileName,
     filePath,
-    size: stat.size,
+    size,
     sha256: hash.digest('hex'),
     fileType: 'file',
   };
@@ -155,22 +168,75 @@ interface HttpResponse {
   body: string;
 }
 
+function normalizeFingerprint(value: string): string {
+  return value.replace(/:/g, '').toLowerCase();
+}
+
+class PinnedTlsAgent extends https.Agent {
+  private readonly expectedPin: string;
+  private readonly verifyWithSystemCa: boolean;
+
+  constructor(expectedPin: string, verifyWithSystemCa: boolean) {
+    super({ keepAlive: false });
+    this.expectedPin = expectedPin;
+    this.verifyWithSystemCa = verifyWithSystemCa;
+  }
+
+  override createConnection(
+    options: https.RequestOptions,
+    onCreate?: (err: Error | null, stream: Duplex) => void,
+  ): Duplex | null | undefined {
+    const host = options.host ?? options.hostname ?? undefined;
+    const port = Number(options.port) || 443;
+    const rawServername = (options as { servername?: unknown }).servername;
+    const servername = typeof rawServername === 'string' ? rawServername : undefined;
+    const socket = tls.connect({
+      host: host ?? undefined,
+      port,
+      servername,
+      rejectUnauthorized: this.verifyWithSystemCa,
+    });
+    let settled = false;
+    const finish = (err: Error | null) => {
+      if (settled) return;
+      settled = true;
+      if (err) {
+        socket.destroy(err);
+        onCreate?.(err, socket);
+      } else {
+        onCreate?.(null, socket);
+      }
+    };
+    socket.once('secureConnect', () => {
+      const cert = socket.getPeerCertificate(true);
+      const actualPin = cert && cert.fingerprint256 ? normalizeFingerprint(cert.fingerprint256) : '';
+      if (
+        this.expectedPin.length !== 64
+        || actualPin.length !== 64
+        || !timingSafeEqual(Buffer.from(actualPin, 'utf8'), Buffer.from(this.expectedPin, 'utf8'))
+      ) {
+        finish(new Error('TLS certificate fingerprint mismatch'));
+        return;
+      }
+      finish(null);
+    });
+    socket.once('error', (err) => finish(err));
+    return undefined;
+  }
+}
+
 function buildTlsOptions(protocol: 'http' | 'https', tlsOpts: TlsOpts): https.RequestOptions {
   if (protocol !== 'https') return {};
-  if (tlsOpts.tlsFingerprintSha256) {
-    const expected = tlsOpts.tlsFingerprintSha256.replace(/:/g, '').toLowerCase();
-    return {
-      rejectUnauthorized: false,
-      checkServerIdentity: (_host: string, cert: PeerCertificate) => {
-        const actual = (cert.fingerprint256 || '').replace(/:/g, '').toLowerCase();
-        if (!actual || actual !== expected) {
-          return new Error('TLS certificate fingerprint mismatch');
-        }
-        return undefined;
-      },
-    };
+  const expectedPin = tlsOpts.tlsFingerprintSha256
+    ? normalizeFingerprint(tlsOpts.tlsFingerprintSha256)
+    : '';
+  const verifyWithSystemCa = !tlsOpts.allowInsecureTls && !expectedPin;
+  if (!expectedPin) {
+    return { rejectUnauthorized: verifyWithSystemCa };
   }
-  return { rejectUnauthorized: !tlsOpts.allowInsecureTls };
+  return {
+    agent: new PinnedTlsAgent(expectedPin, verifyWithSystemCa),
+  };
 }
 
 function httpPostBuffer(

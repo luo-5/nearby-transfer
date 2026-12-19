@@ -121,7 +121,7 @@ function walkDirectory(dirPath, filesList = [], visited = new Set()) {
 
 async function walkDirectoryAsync(dirPath, { maxFiles = 20000, maxDepth = 32, onSkip } = {}, state = { filesList: [], visited: new Set(), depth: 0 }) {
   if (state.depth > maxDepth || state.filesList.length >= maxFiles) return state.filesList;
-  let realDir = dirPath;
+  let realDir;
   try {
     realDir = await fs.promises.realpath(dirPath);
   } catch (_) {

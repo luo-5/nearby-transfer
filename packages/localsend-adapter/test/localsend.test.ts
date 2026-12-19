@@ -7,7 +7,9 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Buffer } from 'node:buffer';
-import { createHash } from 'node:crypto';
+import { createHash, X509Certificate } from 'node:crypto';
+import https from 'node:https';
+import { createRequire } from 'node:module';
 
 import {
   LOCALSEND_MULTICAST_ADDRESS,
@@ -388,4 +390,69 @@ test('discovery: ignores malformed and invalid-port UDP packets', () => {
   const peers = disc.listPeers();
   assert.equal(peers.length, 1);
   assert.equal(peers[0]!.fingerprint, 'p3');
+});
+
+test('sender: HTTPS tlsFingerprintSha256 pins certificate before sending any HTTP request', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nt-ls-pin-'));
+  const filePath = join(dir, 'secret.txt');
+  writeFileSync(filePath, 'pinned payload');
+  const require = createRequire(import.meta.url);
+  const certManager = require('../../../src/v2/cert-manager.js') as {
+    getOrCreateCert: () => { cert: string; key: string };
+  };
+  const { cert, key } = certManager.getOrCreateCert();
+  const realFp = new X509Certificate(cert).fingerprint256;
+  const wrongFp = '00'.repeat(32);
+
+  let serverRequests = 0;
+  const server = https.createServer({ cert, key }, (req, res) => {
+    serverRequests += 1;
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url?.startsWith(`${LOCALSEND_API_PREFIX}/prepare-upload`)) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ sessionId: 's1', files: { f1: 't1' } }));
+      } else if (req.url?.startsWith(`${LOCALSEND_API_PREFIX}/upload`)) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as { port: number }).port;
+  const device: LocalSendDevice = {
+    alias: 'pin-peer',
+    version: LOCALSEND_PROTOCOL_VERSION,
+    deviceModel: 'test',
+    deviceType: 'desktop',
+    fingerprint: 'fp-pin',
+    port,
+    protocol: 'https',
+    host: '127.0.0.1',
+    download: false,
+  };
+  const senderInfo: LocalSendDeviceInfo = createDeviceInfo({ alias: 'sender', fingerprint: 'sfp', port: 12345 });
+  const spec = buildFileSpec(filePath, 'f1');
+
+  try {
+    // Mismatched fingerprint MUST reject before any HTTP bytes reach the server.
+    await assert.rejects(
+      () => sendFiles({ device, files: [spec], senderInfo, tlsFingerprintSha256: wrongFp }),
+      /fingerprint mismatch/i,
+    );
+    assert.equal(serverRequests, 0, 'server must receive 0 HTTP requests on pin mismatch');
+
+    // Matching fingerprint MUST succeed over self-signed HTTPS.
+    const result = await sendFiles({ device, files: [spec], senderInfo, tlsFingerprintSha256: realFp });
+    assert.equal(result.filesSent, 1);
+    assert.equal(serverRequests, 2);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
