@@ -21,7 +21,7 @@ export const STAGING_PREFIX = '.nearby-transfer-staging-';
 export const STAGING_SUFFIX = '.partial';
 export const RESERVATION_ROOT_NAME = '.nearby-transfer-reservations';
 const MAX_COMPONENT_BYTES = 255;
-const PLAN_INPUT_KEYS = ['fsPromises', 'manifest', 'receiveRoot'];
+const PLAN_INPUT_KEYS = ['fsPromises', 'manifest', 'receiveRoot', 'allowExistingStaging'];
 const CLEANUP_INPUT_KEYS = ['fsPromises', 'receiveRoot', 'taskId'];
 
 type FsPromises = typeof fs.promises;
@@ -30,6 +30,7 @@ interface PlanReceiveTargetsInput {
   readonly fsPromises?: FsPromises;
   readonly manifest: unknown;
   readonly receiveRoot: unknown;
+  readonly allowExistingStaging?: boolean;
 }
 
 interface CleanupReceiveStagingInput {
@@ -89,11 +90,18 @@ export async function planReceiveTargets(input: PlanReceiveTargetsInput): Promis
   assertContained(receiveRoot, stagingDirectory, 'Task staging directory');
 
   let ownsStaging = false;
+  let resumedStaging = false;
   const reservations: string[] = [];
   try {
-    await fsPromises.mkdir(stagingDirectory);
-    ownsStaging = true;
-    await assertSafeDirectory(stagingDirectory, fsPromises, 'Task staging directory');
+    const existingStaging = await lstatIfExists(stagingDirectory, fsPromises);
+    if (existingStaging && input.allowExistingStaging === true) {
+      await assertSafeDirectory(stagingDirectory, fsPromises, 'Task staging directory');
+      resumedStaging = true;
+    } else {
+      await fsPromises.mkdir(stagingDirectory);
+      ownsStaging = true;
+      await assertSafeDirectory(stagingDirectory, fsPromises, 'Task staging directory');
+    }
 
     const reservationRoot = path.join(receiveRoot, RESERVATION_ROOT_NAME);
     await ensureSafeDirectory(reservationRoot, fsPromises, 'Receive reservation directory');
@@ -161,7 +169,7 @@ export async function planReceiveTargets(input: PlanReceiveTargetsInput): Promis
     for (const reservationDirectory of reservations.reverse()) {
       await removeOwnedReservation(reservationDirectory, manifest.taskId, fsPromises).catch(() => {});
     }
-    if (ownsStaging) {
+    if (ownsStaging && !resumedStaging) {
       await fsPromises.rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
     }
     throw error;

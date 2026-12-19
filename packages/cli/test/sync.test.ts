@@ -150,10 +150,12 @@ test('sync: planIncrementalSync detects only changed files', async () => {
 test('sync: resume state save/load/delete round-trip', () => {
   const tmp = join(tmpdir(), `nt-resume-${Date.now()}`);
   mkdirSync(tmp, { recursive: true });
+  const taskId = 'AQIDBAUGBwgJCgsMDQ4PEA';
+  const missingTaskId = 'AgMEBQYHCAkKCwwNDg8QEQ';
 
   try {
     const state = {
-      taskId: 'test-task-123',
+      taskId,
       files: [{ path: 'a.txt', committedOffset: 1024, completed: false }],
       nextSequence: 42,
       totalTransferred: 1024,
@@ -161,22 +163,26 @@ test('sync: resume state save/load/delete round-trip', () => {
     };
 
     saveResumeState(tmp, state);
-    const loaded = loadResumeState(tmp, 'test-task-123');
+    const loaded = loadResumeState(tmp, taskId);
     assert.ok(loaded, 'loaded state must not be null');
-    assert.equal(loaded!.taskId, 'test-task-123');
+    assert.equal(loaded!.taskId, taskId);
     assert.equal(loaded!.files.length, 1);
     assert.equal(loaded!.files[0]!.path, 'a.txt');
     assert.equal(loaded!.files[0]!.committedOffset, 1024);
     assert.equal(loaded!.nextSequence, 42);
     assert.equal(loaded!.totalTransferred, 1024);
 
-    // Non-existent returns null
-    const missing = loadResumeState(tmp, 'nonexistent');
+    // Path traversal taskId must be rejected
+    assert.throws(() => saveResumeState(tmp, { ...state, taskId: '../../evil' }), /base64url/);
+    assert.throws(() => loadResumeState(tmp, '../../evil'), /base64url/);
+
+    // Non-existent valid taskId returns null
+    const missing = loadResumeState(tmp, missingTaskId);
     assert.equal(missing, null, 'non-existent task returns null');
 
     // Delete
-    deleteResumeState(tmp, 'test-task-123');
-    const afterDelete = loadResumeState(tmp, 'test-task-123');
+    deleteResumeState(tmp, taskId);
+    const afterDelete = loadResumeState(tmp, taskId);
     assert.equal(afterDelete, null, 'after delete returns null');
   } finally {
     rmSync(tmp, { recursive: true, force: true });

@@ -303,6 +303,9 @@ final class DiscoveryService {
         }
 
         boolean isNewPeer = !peers.containsKey(peer.deviceId);
+        if (isNewPeer && peers.size() >= 256) {
+            return;
+        }
         peers.put(peer.deviceId, peer);
         if (!session.isOperational()) {
             peers.remove(peer.deviceId);

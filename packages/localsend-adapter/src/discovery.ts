@@ -19,6 +19,10 @@ import {
 import { multicastInterfaces } from '@luo-5/core';
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const MAX_PACKET_BYTES = 16 * 1024;
+const MAX_PEERS = 256;
+const PEER_TTL_MS = 60_000;
+const MAX_ALIAS_LEN = 128;
 
 export interface LocalSendDiscoveryOptions {
   alias: string;
@@ -42,7 +46,7 @@ export class LocalSendDiscovery extends EventEmitter {
   private announceIntervalMs: number;
   private socket: dgram.Socket | null = null;
   private announceTimer: NodeJS.Timeout | null = null;
-  private peers = new Map<string, LocalSendDevice>();
+  private peers = new Map<string, LocalSendDevice & { lastSeen: number }>();
 
   constructor(opts: LocalSendDiscoveryOptions) {
     super();
@@ -96,7 +100,11 @@ export class LocalSendDiscovery extends EventEmitter {
   }
 
   listPeers(): LocalSendDevice[] {
-    return Array.from(this.peers.values());
+    const now = Date.now();
+    for (const [fp, entry] of this.peers.entries()) {
+      if (now - entry.lastSeen > PEER_TTL_MS) this.peers.delete(fp);
+    }
+    return Array.from(this.peers.values()).map(({ lastSeen: _ts, ...peer }) => peer);
   }
 
   private announce(): void {
@@ -117,6 +125,7 @@ export class LocalSendDiscovery extends EventEmitter {
   }
 
   private handleMessage(msg: Buffer, rinfo: dgram.RemoteInfo): void {
+    if (msg.length === 0 || msg.length > MAX_PACKET_BYTES) return;
     let info: LocalSendDeviceInfo;
     try {
       const text = utf8Decoder.decode(msg);
@@ -125,22 +134,32 @@ export class LocalSendDiscovery extends EventEmitter {
       return;
     }
 
-    if (!info.fingerprint || info.fingerprint === this.fingerprint) return;
+    if (!info || typeof info !== 'object') return;
+    if (typeof info.fingerprint !== 'string' || !info.fingerprint || info.fingerprint.length > 256 || info.fingerprint === this.fingerprint) return;
+    if (typeof info.port !== 'number' || !Number.isInteger(info.port) || info.port < 1 || info.port > 65535) return;
+    if (info.protocol !== 'http' && info.protocol !== 'https') return;
+    if (typeof info.alias !== 'string' || !info.alias.trim()) return;
+
+    const now = Date.now();
+    for (const [fp, entry] of this.peers.entries()) {
+      if (now - entry.lastSeen > PEER_TTL_MS) this.peers.delete(fp);
+    }
+    if (!this.peers.has(info.fingerprint) && this.peers.size >= MAX_PEERS) return;
 
     const device: LocalSendDevice = {
       fingerprint: info.fingerprint,
-      alias: info.alias,
+      alias: info.alias.trim().slice(0, MAX_ALIAS_LEN),
       host: rinfo.address,
       port: info.port,
       protocol: info.protocol,
       deviceType: info.deviceType,
-      deviceModel: info.deviceModel,
-      version: info.version,
-      download: info.download,
+      deviceModel: typeof info.deviceModel === 'string' ? info.deviceModel.slice(0, MAX_ALIAS_LEN) : 'Unknown',
+      version: typeof info.version === 'string' ? info.version.slice(0, 16) : '2.0',
+      download: Boolean(info.download),
     };
 
     const previous = this.peers.get(device.fingerprint);
-    this.peers.set(device.fingerprint, device);
+    this.peers.set(device.fingerprint, { ...device, lastSeen: now });
     if (!previous) {
       this.emit('peer', device);
     }

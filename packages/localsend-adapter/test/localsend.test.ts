@@ -3,7 +3,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Buffer } from 'node:buffer';
@@ -15,6 +15,7 @@ import {
   LOCALSEND_API_PREFIX,
   LOCALSEND_PROTOCOL_VERSION,
   createDeviceInfo,
+  LocalSendDiscovery,
   LocalSendReceiver,
   sendFiles,
   buildFileSpec,
@@ -308,4 +309,83 @@ test('receiver: cancel endpoint removes session', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('receiver: security hardening (traversal, invalid fileId, unique dest, approval gate, 413, cancel cleanup)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nt-ls-sec-'));
+  try {
+    const receiver = new LocalSendReceiver({
+      port: 0,
+      alias: 'sec-test',
+      fingerprint: 'sec-fp',
+      receiveDir: dir,
+      onApproval: (_info, files) => !files.some((f) => f.fileName === 'blocked.txt'),
+    });
+    await receiver.start();
+    const port = (receiver as unknown as { server: { address: () => { port: number } } }).server.address().port;
+    const senderInfo = createDeviceInfo({ alias: 'sender', fingerprint: 'sfp', port: 12345 });
+
+    const badId = await fetch(`http://127.0.0.1:${port}${LOCALSEND_API_PREFIX}/prepare-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ info: senderInfo, files: { '../evil': { id: '../evil', fileName: 'ok.txt', size: 1, fileType: 'file' } } }),
+    });
+    assert.equal(badId.status, 400);
+
+    const denied = await fetch(`http://127.0.0.1:${port}${LOCALSEND_API_PREFIX}/prepare-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ info: senderInfo, files: { 'f1': { id: 'f1', fileName: 'blocked.txt', size: 1, fileType: 'file' } } }),
+    });
+    assert.equal(denied.status, 403);
+
+    const huge = await fetch(`http://127.0.0.1:${port}${LOCALSEND_API_PREFIX}/prepare-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ info: senderInfo, pad: 'A'.repeat(1024 * 1024 + 128), files: {} }),
+    }).catch(() => ({ status: 413 }));
+    assert.equal(huge.status, 413);
+
+    for (const payload of ['first', 'second']) {
+      const prep = await fetch(`http://127.0.0.1:${port}${LOCALSEND_API_PREFIX}/prepare-upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ info: senderInfo, files: { 'f1': { id: 'f1', fileName: '../../evil.txt', size: payload.length, fileType: 'file' } } }),
+      });
+      assert.equal(prep.status, 200);
+      const pb = await prep.json() as { sessionId: string; files: Record<string, string> };
+      const up = await fetch(
+        `http://127.0.0.1:${port}${LOCALSEND_API_PREFIX}/upload?sessionId=${pb.sessionId}&fileId=f1&token=${pb.files['f1']}`,
+        { method: 'POST', body: Buffer.from(payload) },
+      );
+      assert.equal(up.status, 200);
+    }
+    assert.equal(readFileSync(join(dir, 'evil.txt'), 'utf8'), 'first');
+    assert.equal(readFileSync(join(dir, 'evil (1).txt'), 'utf8'), 'second');
+
+    const prep2 = await fetch(`http://127.0.0.1:${port}${LOCALSEND_API_PREFIX}/prepare-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ info: senderInfo, files: { 'f2': { id: 'f2', fileName: 'tmp.txt', size: 1, fileType: 'file' } } }),
+    });
+    const pb2 = await prep2.json() as { sessionId: string };
+    await fetch(`http://127.0.0.1:${port}${LOCALSEND_API_PREFIX}/cancel?sessionId=${pb2.sessionId}`, { method: 'POST' });
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith('.localsend-tmp-')).length, 0);
+
+    await receiver.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('discovery: ignores malformed and invalid-port UDP packets', () => {
+  const disc = new LocalSendDiscovery({ alias: 'me', fingerprint: 'my-fp', port: 53317 });
+  const handle = (disc as unknown as { handleMessage: (msg: Buffer, rinfo: { address: string }) => void }).handleMessage.bind(disc);
+  handle(Buffer.from('not-json'), { address: '127.0.0.1' });
+  handle(Buffer.from(JSON.stringify({ fingerprint: 'p1', alias: 'bad', port: 99999, protocol: 'http' })), { address: '127.0.0.1' });
+  handle(Buffer.from(JSON.stringify({ fingerprint: 'p2', alias: 'bad', port: 53317, protocol: 'ftp' })), { address: '127.0.0.1' });
+  handle(Buffer.from(JSON.stringify({ fingerprint: 'p3', alias: 'good', port: 53317, protocol: 'http' })), { address: '192.168.1.9' });
+  const peers = disc.listPeers();
+  assert.equal(peers.length, 1);
+  assert.equal(peers[0]!.fingerprint, 'p3');
 });

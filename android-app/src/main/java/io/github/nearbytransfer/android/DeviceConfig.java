@@ -78,6 +78,7 @@ public final class DeviceConfig {
     }
 
     JSONObject toAnnouncement(int port) throws Exception {
+        long timestamp = System.currentTimeMillis();
         JSONObject json = new JSONObject();
         json.put("app", "nearby-transfer");
         json.put("protocolVersion", 1);
@@ -88,7 +89,11 @@ public final class DeviceConfig {
         json.put("signingPublicKey", signingPublicKey);
         json.put("encryptionPublicKey", encryptionPublicKey);
         json.put("fingerprint", fingerprint);
-        json.put("timestamp", System.currentTimeMillis());
+        json.put("timestamp", timestamp);
+        String payload = DiscoveryAnnouncement.signingPayload(
+            1, deviceId, deviceName, port, signingPublicKey, encryptionPublicKey, fingerprint, timestamp
+        );
+        json.put("signature", CryptoUtil.sign(payload, signingPrivateKey));
         return json;
     }
 

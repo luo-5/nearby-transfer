@@ -1,17 +1,20 @@
 /**
- * `nearby-transfer pair --to <device-id|ip>` — initiate pairing, display 6-digit SAS code.
+ * `nearby-transfer pair --to <device-id|ip>` — discover a device and explicitly
+ * display its fingerprint for out-of-band verification.
+ * Automatic unauthenticated pairing is never permitted by `send` or `sync`.
  */
 
 import { parseArgs } from 'node:util';
 import { V2Discovery, type DiscoveredPeerEntry } from '@luo-5/core';
-import { loadOrCreateDevice, parseCommonOptions } from '../device.js';
+import { getDataDir, loadOrCreateDevice, parseCommonOptions } from '../device.js';
 
 export async function pairCommand(args: string[]): Promise<void> {
-  const { values, positionals } = parseArgs({
+  const { values } = parseArgs({
     args,
     options: {
       to: { type: 'string' },
-      ...commonParseOptions(),
+      'data-dir': { type: 'string' },
+      timeout: { type: 'string' },
     },
     allowPositionals: true,
   });
@@ -22,7 +25,7 @@ export async function pairCommand(args: string[]): Promise<void> {
   }
 
   const opts = parseCommonOptions(args);
-  const device = loadOrCreateDevice(opts.dataDir);
+  const device = loadOrCreateDevice(getDataDir(opts.dataDir));
 
   const discovery = new V2Discovery({
     device,
@@ -55,16 +58,12 @@ export async function pairCommand(args: string[]): Promise<void> {
 
   const peer = targetPeer as DiscoveredPeerEntry;
   process.stdout.write(`\nFound device: ${peer.deviceName} (${peer.deviceId})\n`);
+  process.stdout.write(`Address: ${peer.host}:${peer.port}\n`);
   process.stdout.write(`Fingerprint: ${peer.fingerprint}\n\n`);
-  process.stdout.write(`To complete pairing, verify the 6-digit code matches on both devices.
-`);
-  process.stdout.write(`(In the CLI, use "nearby-transfer send" to start a transfer - pairing is automatic.)
-`);
-}
-
-function commonParseOptions() {
-  return {
-    'data-dir': { type: 'string' as const },
-    timeout: { type: 'string' as const },
-  };
+  process.stdout.write(
+    'CLI interactive SAS pairing handshake is not yet implemented.\n' +
+    'Complete 6-digit SAS verification in the desktop or Android app, then import the verified record into trusted-peers.json.\n' +
+    '"send" and "sync" strictly reject untrusted peers.\n',
+  );
+  process.exitCode = 2;
 }

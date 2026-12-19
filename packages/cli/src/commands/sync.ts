@@ -1,24 +1,35 @@
 /**
  * `nearby-transfer sync --dir <directory> --to <device-id|ip>` — recursively
- * sync a directory to a trusted device using the v2 encrypted transfer.
- *
- * Scans the directory, builds a manifest with relative paths preserving
- * subdirectory structure, and runs createDesktopTransferExecutor.
+ * sync a directory to a trusted (paired) device using the v2 encrypted protocol.
  */
 
 import { parseArgs } from 'node:util';
-import { readdirSync, statSync, existsSync, createReadStream } from 'node:fs';
+import { readdirSync, lstatSync, existsSync, createReadStream } from 'node:fs';
 import { resolve, relative, sep, join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { Buffer } from 'node:buffer';
 import {
   V2Discovery,
+  JsonTrustStore,
   createTransferManifest,
   createDesktopTransferExecutor,
   JOB_DIRECTION,
   JOB_STATUS,
+  SOURCE_MAPPING_STATUS,
   type DiscoveredPeerEntry,
+  type TransferJob,
+  type OutgoingCheckpoint,
+  type ExecutorDiscoveredPeer,
 } from '@luo-5/core';
-import { loadOrCreateDevice, parseCommonOptions } from '../device.js';
+import { getDataDir, loadOrCreateDevice, parseCommonOptions } from '../device.js';
+
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+function rawEd25519ToPem(raw: Uint8Array): string {
+  const der = Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(raw)]);
+  const b64 = der.toString('base64');
+  return `-----BEGIN PUBLIC KEY-----\n${b64.match(/.{1,64}/g)!.join('\n')}\n-----END PUBLIC KEY-----\n`;
+}
 
 export interface ScanResult {
   relativePath: string;
@@ -32,10 +43,11 @@ export function scanDirectory(root: string): ScanResult[] {
   function walk(dir: string): void {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const fullPath = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         walk(fullPath);
       } else if (entry.isFile()) {
-        const stat = statSync(fullPath);
+        const stat = lstatSync(fullPath);
         results.push({
           relativePath: relative(root, fullPath).split(sep).join('/'),
           absolutePath: fullPath,
@@ -78,26 +90,22 @@ export async function syncCommand(args: string[]): Promise<void> {
   }
 
   const opts = parseCommonOptions(args);
-  const device = loadOrCreateDevice(opts.dataDir);
+  const dataDir = getDataDir(opts.dataDir);
+  const device = loadOrCreateDevice(dataDir);
+  const trustStore = new JsonTrustStore(dataDir);
 
   const rootDir = resolve(values.dir);
-  if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) {
+  if (!existsSync(rootDir) || !lstatSync(rootDir).isDirectory()) {
     process.stderr.write(`Error: directory not found: ${values.dir}\n`);
     process.exit(1);
   }
 
-  process.stdout.write(`Scanning ${rootDir}...\n`);
   const scanResults = scanDirectory(rootDir);
-
   if (scanResults.length === 0) {
     process.stderr.write('Error: directory is empty\n');
     process.exit(1);
   }
 
-  process.stdout.write(`Found ${scanResults.length} file(s)\n`);
-
-  // Build manifest entries with relative paths
-  process.stdout.write('Computing hashes...\n');
   const entries = [];
   const sources = [];
   for (const file of scanResults) {
@@ -105,12 +113,8 @@ export async function syncCommand(args: string[]): Promise<void> {
     entries.push({ kind: 'file' as const, path: file.relativePath, size: file.size, sha256 });
     sources.push({ path: file.relativePath, sourcePath: file.absolutePath, size: file.size, sha256 });
   }
-
   const manifest = createTransferManifest({ entries });
-  const totalBytes = scanResults.reduce((sum, f) => sum + f.size, 0);
-  process.stdout.write(`  Total: ${manifest.totalFiles} file(s), ${formatBytes(totalBytes)}\n\n`);
 
-  // Discover the target device
   const discovery = new V2Discovery({
     device,
     port: 0,
@@ -138,59 +142,92 @@ export async function syncCommand(args: string[]): Promise<void> {
   }
 
   const peer = targetPeer as DiscoveredPeerEntry;
-  process.stdout.write(`Connected to: ${peer.deviceName} (${peer.deviceId})\n\n`);
+  const trustRecord = await trustStore.get(peer.deviceId);
+  if (!trustRecord) {
+    process.stderr.write(
+      `Error: Device ${peer.deviceName} (${peer.deviceId}) is not trusted yet. Pair it first with "nearby-transfer pair --to ${peer.deviceId}".\n`,
+    );
+    process.exit(1);
+  }
+  const pinnedSigningPem = rawEd25519ToPem(trustRecord.signingPublicKey);
+  if (peer.signingPublicKey && peer.signingPublicKey !== pinnedSigningPem) {
+    process.stderr.write(`Error: Signing key mismatch for trusted peer ${peer.deviceId}. Refusing to connect.\n`);
+    process.exit(1);
+  }
 
   const now = Date.now();
-  const job = {
+  const checkpoint: OutgoingCheckpoint = {
+    taskId: manifest.taskId,
+    senderDeviceId: device.deviceId,
+    receiverDeviceId: peer.deviceId,
+    manifestHash: manifest.taskId,
+    files: sources.map((f) => ({ path: f.path, size: f.size, committedOffset: 0, completed: false })),
+    nextSequence: 0,
+    totalTransferred: 0,
+    issuedAt: now,
+  };
+  const job: TransferJob & { sourceMappingStatus: string; progress: { transferredBytes: number } } = {
     taskId: manifest.taskId,
     peerDeviceId: peer.deviceId,
     direction: JOB_DIRECTION.OUTGOING,
     status: JOB_STATUS.TRANSFERRING,
     manifest,
     sources,
+    sourceMappingStatus: SOURCE_MAPPING_STATUS.AVAILABLE,
+    progress: { transferredBytes: 0 },
     createdAt: now,
     updatedAt: now,
     errorMessage: null,
     diagnosticCode: null,
-    files: [],
-    outgoingCheckpoint: null,
-    localDeviceId: device.deviceId,
-    signingPrivateKey: device.signingPrivateKey,
-    remoteSigningPublicKey: peer.signingPublicKey,
-    remoteEncryptionPublicKey: peer.encryptionPublicKey,
-    peer: { host: peer.host, port: peer.port },
+    files: sources.map((f) => ({ path: f.path, transferredBytes: 0 })),
+    outgoingCheckpoint: checkpoint,
+  };
+
+  const lanPeer: ExecutorDiscoveredPeer = {
+    deviceId: peer.deviceId,
+    deviceName: peer.deviceName,
+    fingerprint: peer.fingerprint,
+    signingPublicKey: pinnedSigningPem,
+    encryptionPublicKey: peer.encryptionPublicKey,
+    host: peer.host,
+    port: peer.port,
   };
 
   const controller = new AbortController();
-  const checkpoint = {
-    files: sources.map((f) => ({ path: f.path, size: f.size, committedOffset: 0, completed: false })),
-    nextSequence: 0,
-    totalTransferred: 0,
-  };
-
-  process.stdout.write('Starting encrypted sync...\n');
+  process.stdout.write(`Starting encrypted sync to ${peer.deviceName} (${peer.deviceId})...\n`);
   try {
     const executor = await createDesktopTransferExecutor({
-      job: job as never,
-      checkpoint: checkpoint as never,
+      job,
+      checkpoint,
       signal: controller.signal,
-      commitRemoteCheckpoint: (() => job) as never,
+      commitRemoteCheckpoint: (cp) => {
+        job.progress.transferredBytes = cp.totalTransferred;
+        job.updatedAt = Date.now();
+        return cp;
+      },
       localDevice: {
         deviceId: device.deviceId,
         signingPrivateKey: device.signingPrivateKey,
+        signingPublicKey: device.signingPublicKey,
       },
       trustedPeerStore: {
-        getTrustedPeer: () => ({
-          identity: {
-            deviceId: peer.deviceId,
-            signingPublicKey: peer.signingPublicKey,
-            encryptionPublicKey: peer.encryptionPublicKey,
-          },
-          permissions: { transfer: true },
-        }),
+        getTrustedPeer: (id: string) => {
+          if (id !== peer.deviceId) return null;
+          return {
+            identity: {
+              deviceId: peer.deviceId,
+              deviceName: trustRecord.name,
+              fingerprint: peer.fingerprint,
+              signingPublicKey: pinnedSigningPem,
+              encryptionPublicKey: peer.encryptionPublicKey,
+            },
+            permissions: { transfer: true },
+            revokedAt: null,
+          };
+        },
       },
       lanService: {
-        listPeers: () => [peer as never],
+        listPeers: () => [lanPeer],
       },
     });
     await executor.done;
@@ -200,11 +237,4 @@ export async function syncCommand(args: string[]): Promise<void> {
     process.stderr.write(`Sync failed: ${msg}\n`);
     process.exit(1);
   }
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
