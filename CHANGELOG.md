@@ -2,6 +2,20 @@
 
 All notable changes to Nearby Transfer will be documented in this file.
 
+## [1.3.1] - 2026-12-19
+
+### Packages
+- Desktop / App: `1.3.1` (Android `versionCode 6` / `versionName '1.3.1'`)
+- `@luo-5/core`: `0.2.2`
+- `@luo-5/cli`: `0.2.2`
+- `@luo-5/localsend-adapter`: `0.1.2`
+
+### Changed & Fixed
+- Completed multi-round review P0–P3 remediation across desktop, protocol core, CLI, LocalSend adapter, and Android client.
+- Added `LICENSE` files into `@luo-5/core`, `@luo-5/cli`, and `@luo-5/localsend-adapter` published packages.
+- Aligned npm workspace dependency ranges (`@luo-5/core: ^0.2.2`) and rebuilt vendored core bundle.
+- Split CI release workflows into OIDC Trusted Publishing (`.github/workflows/release.yml` for `core-v*`, `cli-v*`, `localsend-adapter-v*`) and multi-platform app release (`.github/workflows/release-app.yml` for `v*.*.*`).
+
 ## [Unreleased] - Audit Remediation - 2026-08-29
 
 ### Security
