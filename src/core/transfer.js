@@ -16,6 +16,26 @@ const FILE_STREAM_CHUNK_BYTES = 1024 * 1024;
 const PROGRESS_MIN_BYTES = 1024 * 1024;
 const PROGRESS_MIN_MS = 250;
 const UPLOAD_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_JSON_RESPONSE_BYTES = 1024 * 1024;
+const HASH_CACHE_MAX_ENTRIES = 128;
+const sha256Cache = new Map();
+
+async function cachedSha256File(filePath, stat) {
+  const key = `${path.resolve(filePath)}|${stat.size}|${stat.mtimeMs}`;
+  if (sha256Cache.has(key)) {
+    const val = sha256Cache.get(key);
+    sha256Cache.delete(key);
+    sha256Cache.set(key, val);
+    return val;
+  }
+  const digest = await sha256File(filePath);
+  if (sha256Cache.size >= HASH_CACHE_MAX_ENTRIES) {
+    const oldest = sha256Cache.keys().next().value;
+    if (oldest) sha256Cache.delete(oldest);
+  }
+  sha256Cache.set(key, digest);
+  return digest;
+}
 
 async function sendFile(options) {
   const peer = options.peer;
@@ -36,7 +56,7 @@ async function sendFile(options) {
 
   const transferId = createTransferId();
   const fileName = path.basename(filePath);
-  const fileSha256 = await sha256File(filePath);
+  const fileSha256 = await cachedSha256File(filePath, stat);
   const ephemeral = createX25519KeyPair();
   const key = deriveTransferKey(ephemeral.privateKey, peer.encryptionPublicKey, transferId);
   const file = {
@@ -291,7 +311,14 @@ function postStreamPipeline(peer, requestPath, streams, headers, timeoutMs, onRe
       path: requestPath,
       method: 'POST',
       headers
-    }, (response) => collectJsonResponse(response, resolve, reject));
+    }, (response) => {
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        for (const s of streams) {
+          try { if (s && typeof s.destroy === 'function') s.destroy(); } catch (_) {}
+        }
+      }
+      collectJsonResponse(response, resolve, reject);
+    });
 
     if (typeof onRequestInit === 'function') {
       onRequestInit(request);
@@ -308,9 +335,38 @@ function postStreamPipeline(peer, requestPath, streams, headers, timeoutMs, onRe
 
 function collectJsonResponse(response, resolve, reject) {
   const chunks = [];
-  response.on('data', (chunk) => chunks.push(chunk));
-  response.on('error', reject);
+  let total = 0;
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    response.destroy();
+    reject(new Error('Peer response timed out'));
+  }, 30000);
+  if (timer.unref) timer.unref();
+
+  response.on('data', (chunk) => {
+    if (settled) return;
+    total += chunk.length;
+    if (total > MAX_JSON_RESPONSE_BYTES) {
+      settled = true;
+      clearTimeout(timer);
+      response.destroy();
+      reject(new Error('Peer JSON response exceeded size limit'));
+      return;
+    }
+    chunks.push(chunk);
+  });
+  response.on('error', (err) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    reject(err);
+  });
   response.on('end', () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
     let payload = {};
     const raw = Buffer.concat(chunks).toString('utf8');
     if (raw) {

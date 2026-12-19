@@ -95,7 +95,13 @@ class LanService extends EventEmitter {
   async startPairing(peer, { capabilities = this.capabilities } = {}) {
     assertPeerEndpoint(peer);
     const started = this.pairingApi.startPairing({ capabilities });
-    const connection = await this._connect(peer.host, peer.port, peer.deviceId);
+    let connection;
+    try {
+      connection = await this._connect(peer.host, peer.port, peer.deviceId);
+    } catch (error) {
+      try { this.pairingApi.cancel(started.session.pairingId, 'connect-failed'); } catch (_) {}
+      throw error;
+    }
     connection.binding.pairingId = started.session.pairingId;
     this.connectionsByPairingId.set(started.session.pairingId, connection);
     this._sendControl(connection, MESSAGE_TYPES.PAIRING_OFFER, started.outboundOffer);
@@ -145,11 +151,30 @@ class LanService extends EventEmitter {
     this._registerSocket(socket, { outbound: false });
   }
 
-  _connect(host, port, expectedDeviceId) {
+  _connect(host, port, expectedDeviceId, timeoutMs = 10000) {
     return new Promise((resolve, reject) => {
       const socket = net.createConnection({ host, port });
-      const onError = (error) => { socket.off('connect', onConnect); reject(error); };
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        socket.off('connect', onConnect);
+        socket.off('error', onError);
+        socket.destroy();
+        reject(new Error(`Pairing connection timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+      const onError = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.off('connect', onConnect);
+        reject(error);
+      };
       const onConnect = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         socket.off('error', onError);
         try {
           resolve(this._registerSocket(socket, { outbound: true, expectedDeviceId }));

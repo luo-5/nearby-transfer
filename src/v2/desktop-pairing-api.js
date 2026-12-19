@@ -3,7 +3,7 @@
 const { createPairingOffer, signPairingOffer } = require('./pairing');
 const certManager = require('./cert-manager');
 
-function createDesktopPairingApi({ device, trustedPeerStore, pairingSessionStore }) {
+function createDesktopPairingApi({ device, trustedPeerStore, pairingSessionStore, onPeerChanged }) {
   if (!device || typeof device.signingPrivateKey !== 'string') {
     throw new TypeError('A local device with a signing private key is required');
   }
@@ -16,13 +16,37 @@ function createDesktopPairingApi({ device, trustedPeerStore, pairingSessionStore
 
   return Object.freeze({
     listTrustedPeers: () => trustedPeerStore.listTrustedPeers().map(toPublicPeer),
-    revokeTrustedPeer: (deviceId) => trustedPeerStore.revokeTrustedPeer(deviceId),
+    listRevokedPeers: () => {
+      if (typeof trustedPeerStore.listTrustedPeers !== 'function') return [];
+      return trustedPeerStore.listTrustedPeers({ includeRevoked: true })
+        .filter((p) => p && p.revokedAt !== null)
+        .map(toPublicPeer);
+    },
+    revokeTrustedPeer: (deviceId) => {
+      const res = trustedPeerStore.revokeTrustedPeer(deviceId);
+      if (typeof onPeerChanged === 'function') onPeerChanged(deviceId);
+      return res;
+    },
+    deleteTrustedPeer: (deviceId) => {
+      if (typeof trustedPeerStore.deleteTrustedPeer !== 'function') {
+        throw new Error('deleteTrustedPeer is not supported by store');
+      }
+      const res = trustedPeerStore.deleteTrustedPeer(deviceId);
+      if (typeof onPeerChanged === 'function') onPeerChanged(deviceId);
+      return res;
+    },
     updateTrustedPeerDisplayName: (deviceId, displayName) =>
       toPublicPeerResult(trustedPeerStore.updateTrustedPeerDisplayName(deviceId, displayName)),
-    updateTrustedPeerPermissions: (deviceId, permissions) =>
-      toPublicPeerResult(trustedPeerStore.updateTrustedPeerPermissions(deviceId, permissions)),
-    updateTrustedPeer: (deviceId, options) =>
-      toPublicPeerResult(trustedPeerStore.updateTrustedPeer(deviceId, options)),
+    updateTrustedPeerPermissions: (deviceId, permissions) => {
+      const res = toPublicPeerResult(trustedPeerStore.updateTrustedPeerPermissions(deviceId, permissions));
+      if (typeof onPeerChanged === 'function') onPeerChanged(deviceId);
+      return res;
+    },
+    updateTrustedPeer: (deviceId, options) => {
+      const res = toPublicPeerResult(trustedPeerStore.updateTrustedPeer(deviceId, options));
+      if (typeof onPeerChanged === 'function') onPeerChanged(deviceId);
+      return res;
+    },
     listPairingSessions: () => pairingSessionStore.listActive().map(toPublicSession),
     startPairing: ({ capabilities = [] } = {}) => {
       const started = pairingSessionStore.startOutgoing({
@@ -83,7 +107,9 @@ function registerPairingIpcHandlers(ipcMain, api) {
     throw new TypeError('A desktop pairing API is required');
   }
   ipcMain.handle('v2:list-trusted-peers', () => api.listTrustedPeers());
+  ipcMain.handle('v2:list-revoked-peers', () => api.listRevokedPeers());
   ipcMain.handle('v2:revoke-trusted-peer', (_event, deviceId) => api.revokeTrustedPeer(deviceId));
+  ipcMain.handle('v2:delete-trusted-peer', (_event, deviceId) => api.deleteTrustedPeer(deviceId));
   ipcMain.handle('v2:update-trusted-peer-display-name', (_event, deviceId, displayName) =>
     api.updateTrustedPeerDisplayName(deviceId, displayName));
   ipcMain.handle('v2:update-trusted-peer-permissions', (_event, deviceId, permissions) =>

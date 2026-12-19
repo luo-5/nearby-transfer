@@ -16,6 +16,8 @@ const UPLOAD_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const TRANSFER_REQUEST_LIMIT = 20;
 const TRANSFER_REQUEST_WINDOW_MS = 60 * 1000;
 const MAX_PENDING_TRANSFERS = 32;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_COMMIT_RETRIES = 10000;
 
 class TransferServer {
   constructor(options) {
@@ -55,7 +57,11 @@ class TransferServer {
     this.saveDirectory = ensureSafeDirectory(this.saveDirectory);
     this.server = http.createServer((request, response) => {
       this._handleRequest(request, response).catch((error) => {
-        respondJson(response, 500, { ok: false, error: error.message });
+        if (error && error.statusCode && error.statusCode >= 400 && error.statusCode < 500) {
+          respondJson(response, error.statusCode, { ok: false, error: error.message });
+        } else {
+          respondJson(response, 500, { ok: false, error: 'Internal server error' });
+        }
       });
     });
     this.server.timeout = UPLOAD_IDLE_TIMEOUT_MS;
@@ -75,13 +81,21 @@ class TransferServer {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;
     }
+    for (const active of this.activeIncoming.values()) {
+      try { active.request.destroy(new Error('Server stopping')); } catch (_) {}
+      if (active.tempPath) safeRemove(active.tempPath);
+    }
+    this.activeIncoming.clear();
+    for (const pending of this.pending.values()) {
+      if (Buffer.isBuffer(pending.key)) pending.key.fill(0);
+    }
+    this.pending.clear();
     if (this.server) {
       this.server.close();
       this.server = null;
     }
     this.reservedTransferIds.clear();
     this.requestWindows.clear();
-    this.activeIncoming.clear();
   }
 
   setSaveDirectory(saveDirectory) {
@@ -89,10 +103,16 @@ class TransferServer {
   }
 
   async _handleRequest(request, response) {
-    const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
+    let url;
+    try {
+      url = new URL(request.url || '/', 'http://127.0.0.1');
+    } catch (_) {
+      respondJson(response, 400, { ok: false, error: 'Malformed request URL' });
+      return;
+    }
 
     if (request.method === 'GET' && url.pathname === '/health') {
-      respondJson(response, 200, { ok: true, deviceId: this.device.deviceId });
+      respondJson(response, 200, { ok: true });
       return;
     }
 
@@ -102,7 +122,17 @@ class TransferServer {
     }
 
     if (request.method === 'POST' && url.pathname.startsWith('/transfer/upload/')) {
-      const transferId = decodeURIComponent(url.pathname.slice('/transfer/upload/'.length));
+      let transferId;
+      try {
+        transferId = decodeURIComponent(url.pathname.slice('/transfer/upload/'.length));
+      } catch (_) {
+        respondJson(response, 400, { ok: false, error: 'Malformed transfer ID encoding' });
+        return;
+      }
+      if (!UUID_PATTERN.test(transferId)) {
+        respondJson(response, 400, { ok: false, error: 'Invalid transfer ID format' });
+        return;
+      }
       await this._handleUpload(transferId, request, response);
       return;
     }
@@ -297,8 +327,9 @@ class TransferServer {
         savePath: pending.savePath,
         error: error.message
       });
-      respondJson(response, 400, { ok: false, error: error.message });
+      respondJson(response, 400, { ok: false, error: safeClientErrorMessage(error) });
     } finally {
+      if (Buffer.isBuffer(pending.key)) pending.key.fill(0);
       this.activeIncoming.delete(transferId);
     }
   }
@@ -309,6 +340,7 @@ class TransferServer {
       if (now - pending.createdAt <= PENDING_TTL_MS) {
         continue;
       }
+      if (Buffer.isBuffer(pending.key)) pending.key.fill(0);
       this.pending.delete(transferId);
       this.onTransferEvent({
         transferId,
@@ -350,26 +382,61 @@ function positiveIntegerOption(value, fallback) {
 
 function readJsonBody(request, limit) {
   return new Promise((resolve, reject) => {
+    const declared = parseInt(request.headers['content-length'], 10);
+    if (Number.isFinite(declared) && declared > limit) {
+      const err = new Error('Request body is too large');
+      err.statusCode = 413;
+      request.resume();
+      reject(err);
+      return;
+    }
     let total = 0;
+    let settled = false;
     const chunks = [];
     request.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > limit) {
-        reject(new Error('Request body is too large'));
-        request.destroy();
+        settled = true;
+        const err = new Error('Request body is too large');
+        err.statusCode = 413;
+        request.pause();
+        reject(err);
         return;
       }
       chunks.push(chunk);
     });
     request.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch (error) {
-        reject(error);
+      } catch (_error) {
+        const err = new Error('Invalid JSON request body');
+        err.statusCode = 400;
+        reject(err);
       }
     });
-    request.on('error', reject);
+    request.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
   });
+}
+
+function safeClientErrorMessage(error) {
+  const msg = error && typeof error.message === 'string' ? error.message : '';
+  const allow = [
+    'Received file is larger than declared size',
+    'Received file size does not match declared size',
+    'Received file hash does not match declared hash',
+    'Encrypted frame is too large',
+    'Encrypted stream ended with an incomplete frame',
+    'Upload timed out',
+    '用户已主动取消接收'
+  ];
+  return allow.includes(msg) ? msg : 'Transfer upload failed';
 }
 
 function validateTransferRequest(payload) {
@@ -379,7 +446,7 @@ function validateTransferRequest(payload) {
   if (payload.protocolVersion !== 1) {
     return 'Unsupported protocol version';
   }
-  if (!payload.transferId || typeof payload.transferId !== 'string') {
+  if (!payload.transferId || typeof payload.transferId !== 'string' || !UUID_PATTERN.test(payload.transferId)) {
     return 'Invalid transfer ID';
   }
   if (!payload.sender || typeof payload.sender !== 'object') {
@@ -432,7 +499,7 @@ function safeRemove(target) {
 }
 
 function commitTempFileWithoutOverwrite(tempPath, directory, fileName) {
-  while (true) {
+  for (let attempt = 0; attempt < MAX_COMMIT_RETRIES; attempt += 1) {
     const candidate = uniqueDestinationPath(directory, fileName);
     try {
       fs.linkSync(tempPath, candidate);
@@ -458,6 +525,7 @@ function commitTempFileWithoutOverwrite(tempPath, directory, fileName) {
       throw error;
     }
   }
+  throw new Error('Exceeded maximum retries allocating unique destination filename');
 }
 
 function createProgressLimiter() {

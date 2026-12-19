@@ -37,7 +37,9 @@ try {
   const handlers = new Map();
   registerPairingIpcHandlers({ handle: (channel, handler) => handlers.set(channel, handler) }, api);
   assert.deepStrictEqual(Array.from(handlers.keys()).sort(), [
+    'v2:delete-trusted-peer',
     'v2:list-pairing-sessions',
+    'v2:list-revoked-peers',
     'v2:list-trusted-peers',
     'v2:revoke-trusted-peer',
     'v2:update-trusted-peer',
@@ -105,6 +107,12 @@ try {
   ), /requires library read/);
   assert.strictEqual(handlers.get('v2:revoke-trusted-peer')(null, visiblePeers[0].deviceId), true);
   assert.deepStrictEqual(handlers.get('v2:list-trusted-peers')(), []);
+  const revoked = handlers.get('v2:list-revoked-peers')();
+  assert.strictEqual(revoked.length, 1);
+  assert.strictEqual(revoked[0].deviceId, visiblePeers[0].deviceId);
+  assert.strictEqual(handlers.get('v2:delete-trusted-peer')(null, visiblePeers[0].deviceId), true);
+  assert.deepStrictEqual(handlers.get('v2:list-revoked-peers')(), []);
+  assert.strictEqual(handlers.get('v2:delete-trusted-peer')(null, visiblePeers[0].deviceId), false);
   assert.strictEqual(handlers.get('v2:update-trusted-peer-permissions')(
     null,
     visiblePeers[0].deviceId,

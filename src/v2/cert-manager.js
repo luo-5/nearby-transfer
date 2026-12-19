@@ -4,7 +4,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
-const { app } = require('electron');
+let electronApp = null;
+try {
+  electronApp = require('electron').app || null;
+} catch (_e) {
+  electronApp = null;
+}
 
 function derLen(len) {
   if (len < 128) return Buffer.from([len]);
@@ -108,10 +113,13 @@ class CertManager {
   constructor() {
     let userDataPath = '';
     try {
-      userDataPath = app && app.getPath ? app.getPath('userData') : os.tmpdir();
+      userDataPath = electronApp && electronApp.getPath
+        ? electronApp.getPath('userData')
+        : path.join(os.homedir(), '.nearby-transfer');
     } catch (e) {
-      userDataPath = os.tmpdir();
+      userDataPath = path.join(os.homedir(), '.nearby-transfer');
     }
+    try { fs.mkdirSync(userDataPath, { recursive: true, mode: 0o700 }); } catch (_e) {}
     this.certPath = path.join(userDataPath, 'webdav-cert.pem');
     this.keyPath = path.join(userDataPath, 'webdav-key.pem');
   }
@@ -148,7 +156,10 @@ class CertManager {
     });
 
     const sha256WithRSA = derSeq(derOid('1.2.840.113549.1.1.11'), derTag(0x05, Buffer.alloc(0)));
-    const serial = derTag(0x02, crypto.randomBytes(16));
+    const serialBytes = crypto.randomBytes(16);
+    serialBytes[0] &= 0x7f; // Ensure positive ASN.1 DER INTEGER
+    if (serialBytes[0] === 0 && serialBytes[1] < 0x80) serialBytes[0] = 0x01;
+    const serial = derTag(0x02, serialBytes);
     const now = new Date();
     const exp = new Date();
     exp.setFullYear(now.getFullYear() + 10);

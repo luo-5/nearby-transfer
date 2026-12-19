@@ -3,7 +3,7 @@ const fs = require('fs');
 const { Transform } = require('stream');
 
 const FRAME_HEADER_BYTES = 32;
-const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const HASH_STREAM_CHUNK_BYTES = 1024 * 1024;
 
 function createKeyPair(type) {
@@ -93,9 +93,14 @@ function sha256File(filePath) {
 class EncryptFrameStream extends Transform {
   constructor(key) {
     super();
-    this.key = key;
+    this.key = Buffer.isBuffer(key) ? Buffer.from(key) : Buffer.from(key);
     this.prefix = crypto.randomBytes(8);
     this.counter = 0;
+  }
+
+  _destroy(err, callback) {
+    if (this.key) this.key.fill(0);
+    callback(err);
   }
 
   _transform(chunk, encoding, callback) {
@@ -138,9 +143,17 @@ class EncryptFrameStream extends Transform {
 class DecryptFrameStream extends Transform {
   constructor(key) {
     super();
-    this.key = key;
+    this.key = Buffer.isBuffer(key) ? Buffer.from(key) : Buffer.from(key);
     this.chunks = [];
+    this.headIndex = 0;
     this.bufferedBytes = 0;
+  }
+
+  _destroy(err, callback) {
+    if (this.key) this.key.fill(0);
+    this.chunks = [];
+    this.headIndex = 0;
+    callback(err);
   }
 
   _transform(chunk, encoding, callback) {
@@ -193,14 +206,15 @@ class DecryptFrameStream extends Transform {
   }
 
   _peekUInt32BE() {
-    const first = this.chunks[0];
-    if (first.length >= 4) {
+    const first = this.chunks[this.headIndex];
+    if (first && first.length >= 4) {
       return first.readUInt32BE(0);
     }
 
     const header = Buffer.allocUnsafe(4);
     let copied = 0;
-    for (const chunk of this.chunks) {
+    for (let i = this.headIndex; i < this.chunks.length; i += 1) {
+      const chunk = this.chunks[i];
       const toCopy = Math.min(chunk.length, 4 - copied);
       chunk.copy(header, copied, 0, toCopy);
       copied += toCopy;
@@ -212,35 +226,46 @@ class DecryptFrameStream extends Transform {
     throw new Error('Encrypted stream ended with an incomplete frame');
   }
 
+  _compactChunks() {
+    if (this.headIndex > 64 && this.headIndex * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIndex);
+      this.headIndex = 0;
+    }
+  }
+
   _readBytes(length) {
     if (length === 0) {
       return Buffer.alloc(0);
     }
 
     this.bufferedBytes -= length;
-    const first = this.chunks[0];
+    const first = this.chunks[this.headIndex];
     if (first.length === length) {
-      this.chunks.shift();
+      this.chunks[this.headIndex] = null;
+      this.headIndex += 1;
+      this._compactChunks();
       return first;
     }
     if (first.length > length) {
-      this.chunks[0] = first.subarray(length);
+      this.chunks[this.headIndex] = first.subarray(length);
       return first.subarray(0, length);
     }
 
     const result = Buffer.allocUnsafe(length);
     let offset = 0;
     while (offset < length) {
-      const chunk = this.chunks[0];
+      const chunk = this.chunks[this.headIndex];
       const toCopy = Math.min(chunk.length, length - offset);
       chunk.copy(result, offset, 0, toCopy);
       offset += toCopy;
       if (toCopy === chunk.length) {
-        this.chunks.shift();
+        this.chunks[this.headIndex] = null;
+        this.headIndex += 1;
       } else {
-        this.chunks[0] = chunk.subarray(toCopy);
+        this.chunks[this.headIndex] = chunk.subarray(toCopy);
       }
     }
+    this._compactChunks();
     return result;
   }
 }
