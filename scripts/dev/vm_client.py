@@ -4,35 +4,52 @@ import tarfile
 import tempfile
 import paramiko
 
+import os
+import sys
+
+def _require_env(name):
+    value = os.environ.get(name, '').strip()
+    if not value:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return value
+
 VM_CONFIGS = {
     'ubuntu': {
-        'host': '192.168.80.128',
-        'user': 'l',
-        'pass': '123',
+        'host': os.environ.get('VM_UBUNTU_HOST', ''),
+        'user': os.environ.get('VM_UBUNTU_USER', ''),
+        'pass': os.environ.get('VM_UBUNTU_PASS', ''),
         'os': 'linux',
-        'repo_dir': '/home/l/nearby-transfer'
+        'repo_dir': os.environ.get('VM_UBUNTU_REPO', '/home/user/nearby-transfer')
     },
     'centos': {
-        'host': '192.168.80.130',
-        'user': 'l',
-        'pass': '123',
+        'host': os.environ.get('VM_CENTOS_HOST', ''),
+        'user': os.environ.get('VM_CENTOS_USER', ''),
+        'pass': os.environ.get('VM_CENTOS_PASS', ''),
         'os': 'linux',
-        'repo_dir': '/home/l/nearby-transfer'
+        'repo_dir': os.environ.get('VM_CENTOS_REPO', '/home/user/nearby-transfer')
     },
     'winvm': {
-        'host': '192.168.80.129',
-        'user': '31752',
-        'pass': '123',
+        'host': os.environ.get('VM_WIN_HOST', ''),
+        'user': os.environ.get('VM_WIN_USER', ''),
+        'pass': os.environ.get('VM_WIN_PASS', ''),
         'os': 'windows',
-        'repo_dir': 'C:\\Users\\31752\\nearby-transfer'
+        'repo_dir': os.environ.get('VM_WIN_REPO', '')
     }
 }
 
 def get_client(vm_name):
     cfg = VM_CONFIGS[vm_name]
+    prefix = f"VM_{'WIN' if vm_name == 'winvm' else vm_name.upper()}"
+    host = cfg['host'] or _require_env(f"{prefix}_HOST")
+    user = cfg['user'] or _require_env(f"{prefix}_USER")
+    password = cfg['pass'] or _require_env(f"{prefix}_PASS")
     ssh = paramiko.SSHClient()
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(cfg['host'], port=22, username=cfg['user'], password=cfg['pass'], timeout=15, banner_timeout=30, auth_timeout=30)
+    ssh.load_system_host_keys()
+    known_hosts = os.environ.get('VM_KNOWN_HOSTS')
+    if known_hosts:
+        ssh.load_host_keys(known_hosts)
+    ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
+    ssh.connect(host, port=22, username=user, password=password, timeout=15, banner_timeout=30, auth_timeout=30)
     return ssh
 
 def exec_cmd(vm_name, cmd, timeout=30):

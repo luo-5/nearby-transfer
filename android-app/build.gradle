@@ -21,13 +21,27 @@ android {
         buildConfigField 'boolean', 'ENABLE_COMPOSE_SHELL', 'false'
     }
 
+    signingConfigs {
+        release {
+            def storePath = System.getenv('NEARBY_RELEASE_STORE_FILE')
+            if (storePath) {
+                storeFile file(storePath)
+                storePassword System.getenv('NEARBY_RELEASE_STORE_PASSWORD') ?: ''
+                keyAlias System.getenv('NEARBY_RELEASE_KEY_ALIAS') ?: ''
+                keyPassword System.getenv('NEARBY_RELEASE_KEY_PASSWORD') ?: ''
+            }
+        }
+    }
+
     buildTypes {
         debug {
             // The experimental activity can be opened explicitly in debug builds.
             buildConfigField 'boolean', 'ENABLE_COMPOSE_SHELL', 'true'
         }
         release {
-            signingConfig signingConfigs.debug
+            if (System.getenv('NEARBY_RELEASE_STORE_FILE')) {
+                signingConfig signingConfigs.release
+            }
             buildConfigField 'boolean', 'ENABLE_COMPOSE_SHELL', 'false'
         }
     }
@@ -72,7 +86,7 @@ ksp {
 }
 
 dependencies {
-    implementation 'org.bouncycastle:bcprov-jdk18on:1.77'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
 
     implementation platform('androidx.compose:compose-bom:2024.09.03')
     implementation 'androidx.activity:activity-compose:1.9.2'

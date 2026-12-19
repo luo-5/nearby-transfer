@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ ubuntu-latest, windows-latest, macos-latest ]
-        node-version: [ 22.x, 24.x ]
+        node-version: [ 24.x ]
 
     steps:
       - name: Checkout Code
@@ -29,7 +29,10 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
-      - name: TypeScript Typecheck
+      - name: Build Vendored Core
+        run: npm run build:vendor
+
+      - name: TypeScript Typecheck (All Workspaces)
         run: npm run typecheck
 
       - name: Syntax & Lint Verification
@@ -40,6 +43,9 @@ jobs:
 
       - name: Run CLI Test Suite
         run: npm run test:cli --if-present
+
+      - name: Run LocalSend Adapter Test Suite
+        run: npm test --workspace @luo-5/localsend-adapter
 
       - name: Run Interoperability & Integration Tests
         run: npm test

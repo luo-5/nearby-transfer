@@ -91,9 +91,19 @@ The devices must be on the same LAN. Firewalls need to allow UDP port `47777` fo
 
 ## Verify and build · 验证与构建
 
+Cold-start verification requires installing dependencies and building the vendored `@luo-5/core` bundle first (`pretest` also triggers `build:vendor`):
+
+冷启动验证需先安装依赖并构建内嵌 `@luo-5/core` 产物（`pretest` 亦会自动触发 `build:vendor`）：
+
 ```bash
+npm ci
+npm run build:vendor
 npm run check
+npm run typecheck
 npm test
+npm run test:core
+npm run test:cli
+npm test --workspace @luo-5/localsend-adapter
 ```
 
 Build desktop artifacts on the matching host platform:

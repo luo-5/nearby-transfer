@@ -1,6 +1,5 @@
-$git = "C:\Users\31752\AppData\Local\Programs\MinGit\cmd\git.exe"
-$gh = "C:\Users\31752\AppData\Local\Programs\gh\gh.exe"
-$token = (& $gh auth token).Trim()
+﻿$git = "git"
+$gh = "gh"
 
 Write-Host "================================================="
 Write-Host ">>> 1. GitHub API 远端分支与最新提交查询 <<<"
@@ -8,9 +7,9 @@ Write-Host "================================================="
 & $gh api repos/luo-5/nearby-transfer/branches/next/1.0 --jq '{branch: .name, latest_sha: .commit.sha, commit_message: .commit.commit.message, author: .commit.commit.author.name, date: .commit.commit.author.date}'
 
 Write-Host "`n================================================="
-Write-Host ">>> 2. Git ls-remote 远程引用真实哈希查询 <<<"
+Write-Host ">>> 2. Git ls-remote 远程引用真实哈希查询（使用 git credential helper，不在命令行传令牌） <<<"
 Write-Host "================================================="
-& $git ls-remote "https://${token}@github.com/luo-5/nearby-transfer.git" next/1.0
+& $git ls-remote "https://github.com/luo-5/nearby-transfer.git" next/1.0
 
 Write-Host "`n================================================="
 Write-Host ">>> 3. 本地与远程 HEAD 哈希对比 <<<"

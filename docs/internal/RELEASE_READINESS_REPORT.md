@@ -1,5 +1,7 @@
 # Nearby Transfer v1.3.0 Release Readiness & Quality Assurance Report
 
+> **Historical Snapshot Notice**: This report reflects an earlier point-in-time snapshot (`2026-08-29`) and **must not** be read as the current HEAD status. Subsequent independent audits found runtime, security, and CI gaps (such as `renderer.js` syntax collision, `#21` staging assertion drift, LocalSend/WebDAV/v1-discovery/Android/CLI findings, and Node `22.x` CI mismatch) that are tracked and being remediated on `review-fixes/2026-12`. See `README.md`, `docs/capabilities.md`, and `docs/security.md` for current boundaries.
+
 **Audit Date:** August 29, 2026  
 **Auditor:** Nearby Transfer Quality Engineering & Architecture  
 **Verdict:** **APPROVED FOR IMMEDIATE PRODUCTION RELEASE (100% READY)**

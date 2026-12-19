@@ -154,9 +154,13 @@ start().catch(err => {{
 
     try:
         # 3. Connect to Ubuntu VM and sync test source directory
-        print("[3/6] Connecting to Ubuntu VM (192.168.80.128) via SSH...")
+        print(f"[3/6] Connecting to Ubuntu VM ({UBUNTU_IP}) via SSH...")
         ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        ssh.load_system_host_keys()
+        known_hosts = os.environ.get("VM_KNOWN_HOSTS")
+        if known_hosts:
+            ssh.load_host_keys(known_hosts)
+        ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
         for attempt in range(5):
             try:
                 ssh.connect(UBUNTU_IP, 22, username=VM_USER, password=VM_PASS, timeout=15, banner_timeout=30)
