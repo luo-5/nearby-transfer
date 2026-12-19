@@ -139,7 +139,7 @@ jobs:
         shell: bash
         run: |
           npm --version
-          tarball="release-assets/${{ needs.package.outputs.tarball }}"
+          tarball="./release-assets/${{ needs.package.outputs.tarball }}"
           if [ '${{ needs.package.outputs.workspace }}' != '@luo-5/core' ]; then
             core_range='${{ needs.package.outputs.core_range }}'
             test -n "$core_range" || { echo 'Dependent package does not declare an @luo-5/core range' >&2; exit 1; }
