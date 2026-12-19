@@ -84,6 +84,7 @@ function assertWellFormedString(value: string, path: string): void {
 // keeping this module free of Node-specific imports.
 function isArrayBufferLike(value: object): boolean {
   if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) return true;
-  if (typeof Buffer !== 'undefined' && typeof Buffer.isBuffer === 'function' && Buffer.isBuffer(value)) return true;
+  const maybeBuffer = (globalThis as { Buffer?: { isBuffer?: (v: unknown) => boolean } }).Buffer;
+  if (maybeBuffer && typeof maybeBuffer.isBuffer === 'function' && maybeBuffer.isBuffer(value)) return true;
   return false;
 }
