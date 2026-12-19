@@ -292,7 +292,7 @@ final class V2IncomingTransferCoordinator implements V2LanService.TransferHandle
 
         PendingApproval slot = claim(verified.taskId);
         if (slot == null) {
-            sendDecision(connection, verified, "busy");
+            sendDecision(connection, verified, "busy", false);
             return;
         }
 
@@ -301,7 +301,7 @@ final class V2IncomingTransferCoordinator implements V2LanService.TransferHandle
         try {
             if (isClosed()) return;
             if (jobs.exists(verified.taskId)) {
-                sendDecision(connection, verified, "busy");
+                sendDecision(connection, verified, "busy", false);
                 return;
             }
 
@@ -343,7 +343,7 @@ final class V2IncomingTransferCoordinator implements V2LanService.TransferHandle
                 transitionQuietly(
                     verified.taskId, "FAILED", "Incoming transfer approval timed out.", false
                 );
-                if (!isClosed()) sendDecision(connection, verified, "rejected");
+                if (!isClosed()) sendDecision(connection, verified, "rejected", true);
                 return;
             } catch (CancellationException error) {
                 transitionQuietly(verified.taskId, "CANCELLED", null, false);
@@ -351,11 +351,11 @@ final class V2IncomingTransferCoordinator implements V2LanService.TransferHandle
             } catch (InterruptedException error) {
                 Thread.currentThread().interrupt();
                 transitionQuietly(verified.taskId, "FAILED", "Incoming transfer approval was interrupted.", false);
-                if (!isClosed()) sendDecision(connection, verified, "rejected");
+                if (!isClosed()) sendDecision(connection, verified, "rejected", true);
                 return;
             } catch (ExecutionException | CompletionException error) {
                 transitionQuietly(verified.taskId, "FAILED", "Incoming transfer approval failed.", false);
-                if (!isClosed()) sendDecision(connection, verified, "rejected");
+                if (!isClosed()) sendDecision(connection, verified, "rejected", true);
                 return;
             }
 
@@ -365,7 +365,7 @@ final class V2IncomingTransferCoordinator implements V2LanService.TransferHandle
             }
             if (approval != Approval.ACCEPT) {
                 jobs.transition(verified.taskId, "CANCELLED", clock.nowEpochMillis(), null, false);
-                sendDecision(connection, verified, "rejected");
+                sendDecision(connection, verified, "rejected", true);
                 return;
             }
 
@@ -377,7 +377,7 @@ final class V2IncomingTransferCoordinator implements V2LanService.TransferHandle
             }
             if (!sameAuthorization(peer, currentPeer)) {
                 jobs.transition(verified.taskId, "CANCELLED", clock.nowEpochMillis(), null, false);
-                sendDecision(connection, verified, "unauthorized");
+                sendDecision(connection, verified, "unauthorized", true);
                 return;
             }
             if (!beginHandoff(slot)) {
@@ -391,7 +391,7 @@ final class V2IncomingTransferCoordinator implements V2LanService.TransferHandle
             } catch (Exception error) {
                 Log.e(TAG, "prepare runtime error for task " + verified.taskId, error);
                 jobs.transition(verified.taskId, "FAILED", clock.nowEpochMillis(), "Runtime preparation failed", false);
-                sendDecision(connection, verified, "rejected");
+                sendDecision(connection, verified, "rejected", true);
                 return;
             }
 
@@ -430,9 +430,9 @@ final class V2IncomingTransferCoordinator implements V2LanService.TransferHandle
             Log.e(TAG, "approval coordination exception", error);
             if (persisted) {
                 transitionQuietly(verified.taskId, "FAILED", "Incoming transfer approval coordination failed.", false);
-                if (!acceptedDecisionStarted && !isClosed()) sendDecision(connection, verified, "rejected");
+                if (!acceptedDecisionStarted && !isClosed()) sendDecision(connection, verified, "rejected", true);
             } else if (!isClosed()) {
-                sendDecision(connection, verified, "busy");
+                sendDecision(connection, verified, "busy", false);
             }
         } finally {
             release(slot);
@@ -513,14 +513,16 @@ final class V2IncomingTransferCoordinator implements V2LanService.TransferHandle
     }
 
     private void sendDecision(ConnectionHandle connection, V2TransferBootstrap.VerifiedManifest manifest,
-                              String decision) {
+                              String decision, boolean ownsJob) {
         try {
             connection.sendDecisionFrame(V2TransferBootstrap.createDecisionFrame(
                 manifest, decision, localSigningPrivateKey, clock.nowEpochMillis()
             ));
         } catch (Exception e) {
             Log.w(TAG, "Failed to send decision frame for task " + manifest.taskId, e);
-            transitionQuietly(manifest.taskId, "FAILED", "Failed to send decision frame.", true);
+            if (ownsJob) {
+                transitionQuietly(manifest.taskId, "FAILED", "Failed to send decision frame.", true);
+            }
         }
     }
 

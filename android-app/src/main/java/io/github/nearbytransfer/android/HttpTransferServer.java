@@ -35,6 +35,9 @@ final class HttpTransferServer {
     private static final int MAX_HEADER_LINE_BYTES = 8192;
     private static final int SOCKET_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
     private static final int MAX_ACTIVE_CONNECTIONS = 16;
+    private static final int MAX_PENDING_TRANSFERS = 32;
+    private static final int MAX_REQUESTS_PER_IP_PER_MINUTE = 60;
+    private static final long RATE_LIMIT_WINDOW_MS = 60_000L;
     private static final long PENDING_TTL_MS = 5 * 60 * 1000;
     private static final long PROGRESS_MIN_BYTES = 1024 * 1024;
     private static final long PROGRESS_MIN_MS = 250;
@@ -45,6 +48,7 @@ final class HttpTransferServer {
     private final IncomingDecision incomingDecision;
     private final TransferEventSink eventSink;
     private final Map<String, PendingTransfer> pending = new ConcurrentHashMap<>();
+    private final Map<String, RateWindow> rateWindows = new ConcurrentHashMap<>();
     private final RuntimeFactory runtimeFactory;
     private final Object lifecycleLock = new Object();
     private final int maxActiveConnections;
@@ -263,9 +267,14 @@ final class HttpTransferServer {
         try {
             OutputStream output = socket.getOutputStream();
             try {
+                String remoteIp = socket.getInetAddress() != null ? socket.getInetAddress().getHostAddress() : "unknown";
+                if (!allowRequest(remoteIp)) {
+                    respondJson(output, 429, jsonObject("ok", false, "error", "Too many requests"));
+                    return;
+                }
                 HttpRequest request = HttpRequest.read(socket.getInputStream());
                 if ("GET".equals(request.method) && "/health".equals(request.path)) {
-                    respondJson(output, 200, jsonObject("ok", true, "deviceId", device.deviceId));
+                    respondJson(output, 200, jsonObject("ok", true));
                     return;
                 }
                 if ("POST".equals(request.method) && "/transfer/request".equals(request.path)) {
@@ -379,17 +388,31 @@ final class HttpTransferServer {
             return;
         }
 
-        SaveTarget.PendingSave pendingSave = requestSaveTarget.prepare(safeName);
+        SaveTarget.PendingSave pendingSave;
+        synchronized (lifecycleLock) {
+            if (!running) {
+                respondJson(output, 409, jsonObject("accepted", false, "error", "Transfer server is stopping"));
+                return;
+            }
+            if (pending.size() >= MAX_PENDING_TRANSFERS) {
+                eventSink.onTransferEvent(new TransferEvent(transferId, "receive", "failed", safeName, 0, incoming.size, "Too many pending transfers"));
+                respondJson(output, 429, jsonObject("accepted", false, "error", "Too many pending transfers"));
+                return;
+            }
+        }
+        pendingSave = requestSaveTarget.prepare(safeName);
         PendingTransfer transfer = new PendingTransfer(System.currentTimeMillis(), key, sender, safeName, incoming.size, incoming.sha256, pendingSave);
         boolean registered;
         synchronized (lifecycleLock) {
-            registered = running && pending.putIfAbsent(transferId, transfer) == null;
+            registered = running && pending.size() < MAX_PENDING_TRANSFERS && pending.putIfAbsent(transferId, transfer) == null;
         }
         if (!registered) {
             abortQuietly(transfer);
-            String error = running ? "Transfer ID is already pending" : "Transfer server is stopping";
+            String error = !running ? "Transfer server is stopping"
+                : pending.containsKey(transferId) ? "Transfer ID is already pending" : "Too many pending transfers";
+            int status = pending.size() >= MAX_PENDING_TRANSFERS && running && !pending.containsKey(transferId) ? 429 : 409;
             eventSink.onTransferEvent(new TransferEvent(transferId, "receive", "failed", safeName, 0, incoming.size, error));
-            respondJson(output, 409, jsonObject("accepted", false, "error", error));
+            respondJson(output, status, jsonObject("accepted", false, "error", error));
             return;
         }
         eventSink.onTransferEvent(new TransferEvent(transferId, "receive", "accepted", safeName, 0, incoming.size, null));
@@ -487,7 +510,38 @@ final class HttpTransferServer {
     static String safeFilename(String fileName) {
         String name = fileName == null || fileName.trim().isEmpty() ? "file" : new File(fileName).getName();
         String safe = name.replaceAll("[<>:\"/\\\\|?*\\p{Cntrl}]", "_").trim();
-        return safe.isEmpty() ? "file" : safe;
+        while (safe.startsWith(".") || safe.endsWith(".")) {
+            safe = safe.replaceAll("^\\.+|\\.+$", "").trim();
+        }
+        if (safe.isEmpty() || ".".equals(safe) || "..".equals(safe)) {
+            return "file";
+        }
+        return safe;
+    }
+
+    private boolean allowRequest(String remoteIp) {
+        long now = System.currentTimeMillis();
+        if (rateWindows.size() > 512) {
+            rateWindows.entrySet().removeIf(entry -> now - entry.getValue().windowStart > RATE_LIMIT_WINDOW_MS);
+        }
+        RateWindow window = rateWindows.compute(remoteIp, (ip, existing) -> {
+            if (existing == null || now - existing.windowStart > RATE_LIMIT_WINDOW_MS) {
+                return new RateWindow(now, 1);
+            }
+            existing.count += 1;
+            return existing;
+        });
+        return window.count <= MAX_REQUESTS_PER_IP_PER_MINUTE;
+    }
+
+    private static final class RateWindow {
+        final long windowStart;
+        int count;
+
+        RateWindow(long windowStart, int count) {
+            this.windowStart = windowStart;
+            this.count = count;
+        }
     }
 
     static File uniqueDestination(File directory, String fileName) {

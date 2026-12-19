@@ -19,7 +19,7 @@ function registerLibraryServiceIpcHandlers(ipcMain, libraryService, { dialog, sh
       shares,
       primaryShare,
       isDefault: primaryShare ? (defaultDir && path.resolve(primaryShare.localPath) === path.resolve(defaultDir)) : true,
-      webDavUrl: status.port ? `http://${ip}:${status.port}/webdav/default-share` : null
+      webDavUrl: status.port ? `https://${ip}:${status.port}/webdav/default-share` : null
     };
   });
 
@@ -84,7 +84,8 @@ function registerLibraryServiceIpcHandlers(ipcMain, libraryService, { dialog, sh
       fs.mkdirSync(target.localPath, { recursive: true });
     }
     if (shell && typeof shell.openPath === 'function') {
-      await shell.openPath(target.localPath);
+      const errMsg = await shell.openPath(target.localPath);
+      if (errMsg) return { ok: false, error: errMsg };
       return { ok: true, path: target.localPath };
     }
     return { ok: false, error: 'Shell openPath not available' };

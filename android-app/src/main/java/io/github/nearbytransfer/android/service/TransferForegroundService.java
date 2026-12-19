@@ -38,6 +38,8 @@ public class TransferForegroundService extends Service {
     public static final String ACTION_PAUSE_TRANSFER = "io.github.nearbytransfer.action.PAUSE_TRANSFER";
     public static final String ACTION_RESUME_TRANSFER = "io.github.nearbytransfer.action.RESUME_TRANSFER";
     public static final String ACTION_CANCEL_TRANSFER = "io.github.nearbytransfer.action.CANCEL_TRANSFER";
+    public static final String EXTRA_BROADCAST_TOKEN = "extra_broadcast_token";
+    public static final String BROADCAST_TOKEN = java.util.UUID.randomUUID().toString();
 
     private static final String CHANNEL_ID = "nearby_transfer_progress_channel";
     private static final int NOTIFICATION_ID = 7701;
@@ -206,12 +208,14 @@ public class TransferForegroundService extends Service {
         if (isPaused) {
             Intent resumeIntent = new Intent(ACTION_RESUME_TRANSFER);
             resumeIntent.setPackage(getPackageName());
+            resumeIntent.putExtra(EXTRA_BROADCAST_TOKEN, BROADCAST_TOKEN);
             if (taskId != null) resumeIntent.putExtra(EXTRA_TASK_ID, taskId);
             PendingIntent resumePending = PendingIntent.getBroadcast(this, 1, resumeIntent, pendingFlags);
             builder.addAction(new NotificationCompat.Action.Builder(0, "继续", resumePending).build());
         } else {
             Intent pauseIntent = new Intent(ACTION_PAUSE_TRANSFER);
             pauseIntent.setPackage(getPackageName());
+            pauseIntent.putExtra(EXTRA_BROADCAST_TOKEN, BROADCAST_TOKEN);
             if (taskId != null) pauseIntent.putExtra(EXTRA_TASK_ID, taskId);
             PendingIntent pausePending = PendingIntent.getBroadcast(this, 2, pauseIntent, pendingFlags);
             builder.addAction(new NotificationCompat.Action.Builder(0, "暂停", pausePending).build());
@@ -219,6 +223,7 @@ public class TransferForegroundService extends Service {
 
         Intent cancelIntent = new Intent(ACTION_CANCEL_TRANSFER);
         cancelIntent.setPackage(getPackageName());
+        cancelIntent.putExtra(EXTRA_BROADCAST_TOKEN, BROADCAST_TOKEN);
         if (taskId != null) cancelIntent.putExtra(EXTRA_TASK_ID, taskId);
         PendingIntent cancelPending = PendingIntent.getBroadcast(this, 3, cancelIntent, pendingFlags);
         builder.addAction(new NotificationCompat.Action.Builder(0, "取消", cancelPending).build());

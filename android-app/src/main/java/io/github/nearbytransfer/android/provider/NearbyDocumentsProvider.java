@@ -35,7 +35,8 @@ public class NearbyDocumentsProvider extends DocumentsProvider {
         DocumentsContract.Root.COLUMN_SUMMARY,
         DocumentsContract.Root.COLUMN_FLAGS,
         DocumentsContract.Root.COLUMN_MIME_TYPES,
-        DocumentsContract.Root.COLUMN_AVAILABLE_BYTES
+        DocumentsContract.Root.COLUMN_AVAILABLE_BYTES,
+        DocumentsContract.Root.COLUMN_ICON
     };
 
     private static final String[] DEFAULT_DOCUMENT_PROJECTION = new String[] {
@@ -151,34 +152,74 @@ public class NearbyDocumentsProvider extends DocumentsProvider {
     public ParcelFileDescriptor openDocument(String documentId, String mode, CancellationSignal signal) throws FileNotFoundException {
         Context context = getContext();
         if (context == null) throw new FileNotFoundException("Context is null");
+        String validId = validateDocumentId(documentId);
 
         File cacheDir = new File(context.getCacheDir(), "webdav_cache");
         if (!cacheDir.exists()) cacheDir.mkdirs();
 
-        String safeFileName = documentId.replace('/', '_');
+        String safeFileName = cacheFileNameFor(validId);
         File localCachedFile = new File(cacheDir, safeFileName);
-        if (localCachedFile.exists()) {
-            localCachedFile.delete();
-        }
 
         String token = getSessionToken();
         if (token != null) {
             try {
-                String downloadUrl = "/webdav/" + DEFAULT_SHARE_ID + "/" + Uri.encode(documentId);
-                WebDavClient.downloadFile(getTargetServerIp(), getTargetServerPort(), token, downloadUrl, localCachedFile, null);
+                String downloadUrl = "/webdav/" + DEFAULT_SHARE_ID + "/" + Uri.encode(validId, "/");
+                try (FileOutputStream out = new FileOutputStream(localCachedFile)) {
+                    WebDavClient.downloadToStream(getTargetServerIp(), getTargetServerPort(), token, downloadUrl, out, null, null, null);
+                }
             } catch (Exception e) {
+                if (localCachedFile.exists()) localCachedFile.delete();
                 throw new FileNotFoundException("Failed to fetch fresh remote file: " + e.getMessage());
             }
         } else {
             throw new FileNotFoundException("Not authenticated to fetch remote file");
         }
 
-        if (!localCachedFile.exists() || localCachedFile.length() == 0) {
+        if (!localCachedFile.exists()) {
             throw new FileNotFoundException("Remote file does not exist on active share");
         }
 
         int accessMode = ParcelFileDescriptor.parseMode(mode);
         return ParcelFileDescriptor.open(localCachedFile, accessMode);
+    }
+
+    static String validateDocumentId(String documentId) throws FileNotFoundException {
+        if (documentId == null || documentId.trim().isEmpty() || ROOT_ID.equals(documentId)) {
+            throw new FileNotFoundException("Invalid document ID");
+        }
+        if (documentId.startsWith("/") || documentId.contains("\\")) {
+            throw new FileNotFoundException("Invalid document ID path");
+        }
+        for (int i = 0; i < documentId.length(); i++) {
+            char c = documentId.charAt(i);
+            if (c < 0x20 || c == 0x7f) {
+                throw new FileNotFoundException("Control character in document ID");
+            }
+        }
+        for (String segment : documentId.split("/")) {
+            if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
+                throw new FileNotFoundException("Traversal segment in document ID");
+            }
+        }
+        return documentId;
+    }
+
+    private static String cacheFileNameFor(String documentId) {
+        try {
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(documentId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                hex.append(String.format(java.util.Locale.ROOT, "%02x", hash[i]));
+            }
+            int slash = documentId.lastIndexOf('/');
+            String base = (slash >= 0 ? documentId.substring(slash + 1) : documentId)
+                .replaceAll("[^A-Za-z0-9._-]", "_");
+            if (base.isEmpty() || ".".equals(base) || "..".equals(base)) base = "file";
+            return hex + "_" + base;
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     private void includeDocument(MatrixCursor result, String documentId) {

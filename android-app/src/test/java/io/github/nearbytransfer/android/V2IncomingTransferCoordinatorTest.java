@@ -196,6 +196,45 @@ public final class V2IncomingTransferCoordinatorTest {
         coordinator.close();
     }
 
+    @Test public void busyDecisionWriteFailureDoesNotFailExistingActiveJob() throws Exception {
+        FakeJobs jobs = new FakeJobs();
+        CompletableFuture<V2IncomingTransferCoordinator.Approval> firstDecision = new CompletableFuture<>();
+        CountDownLatch prompted = new CountDownLatch(1);
+        V2IncomingTransferCoordinator coordinator = coordinator(
+            jobs,
+            request -> {
+                prompted.countDown();
+                return firstDecision;
+            },
+            (socket, manifest, peer) -> { },
+            2_000L
+        );
+        FakeConnection first = new FakeConnection();
+        Thread worker = new Thread(() -> coordinator.handleManifestFrame(
+            uncheckedManifestFrame(TASK_ID, RECEIVER_ID, senderPrivateKey), first
+        ));
+        worker.start();
+        assertTrue(prompted.await(2, TimeUnit.SECONDS));
+
+        V2IncomingTransferCoordinator.ConnectionHandle throwingSecond = new V2IncomingTransferCoordinator.ConnectionHandle() {
+            @Override public void sendDecisionFrame(V2WireFrame.Frame frame) {
+                throw new IllegalStateException("broken pipe on busy peer");
+            }
+            @Override public Socket detachForTransfer() {
+                throw new AssertionError("Busy peer must not detach socket");
+            }
+        };
+        coordinator.handleManifestFrame(
+            manifestFrame(TASK_ID, RECEIVER_ID, senderPrivateKey), throwingSecond
+        );
+        assertEquals(Collections.singletonList("CREATE"), new ArrayList<>(jobs.events));
+
+        firstDecision.complete(V2IncomingTransferCoordinator.Approval.REJECT);
+        worker.join(2_000L);
+        assertEquals(Arrays.asList("CREATE", "CANCELLED"), jobs.events);
+        coordinator.close();
+    }
+
     @Test public void approvalTimeoutFailsPersistedJobAndRejects() throws Exception {
         FakeJobs jobs = new FakeJobs();
         CompletableFuture<V2IncomingTransferCoordinator.Approval> approval = new CompletableFuture<>();

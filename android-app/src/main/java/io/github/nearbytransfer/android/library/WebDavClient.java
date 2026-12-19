@@ -153,6 +153,7 @@ public class WebDavClient {
     }
 
     public static List<WebDavItem> listFiles(String serverIp, int port, String token, String shareId, String subPath) throws Exception {
+        ensureEndpointPinnedBeforeToken(serverIp, port);
         HttpURLConnection conn = null;
         try {
             String pathParam = subPath == null ? "" : URLEncoder.encode(subPath, "UTF-8");
@@ -198,16 +199,46 @@ public class WebDavClient {
     }
 
     public static void downloadFile(String serverIp, int port, String token, String downloadUrl, File destFile, ProgressListener listener, java.util.concurrent.atomic.AtomicBoolean cancelSignal, java.util.concurrent.atomic.AtomicBoolean pauseSignal) throws Exception {
-        HttpURLConnection conn = null;
-        File tempFile = new File(destFile.getAbsolutePath() + ".tmp");
+        File parent = destFile.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+        }
+        File target = uniqueFile(parent, destFile.getName());
+        File tempFile = new File(parent, "." + target.getName() + "." + newAuthNonce() + ".tmp");
         try {
-            String fullUrl = "https://" + serverIp + ":" + port + downloadUrl;
-            URL url = new URL(fullUrl);
+            try (FileOutputStream out = new FileOutputStream(tempFile)) {
+                downloadToStream(serverIp, port, token, downloadUrl, out, listener, cancelSignal, pauseSignal);
+                out.flush();
+            }
+            if (!tempFile.renameTo(target)) {
+                throw new IllegalStateException("无法写入目标文件：" + target.getName());
+            }
+        } catch (Exception e) {
+            if (tempFile.exists()) tempFile.delete();
+            throw e;
+        }
+    }
+
+    public static void downloadToStream(
+        String serverIp,
+        int port,
+        String token,
+        String downloadUrl,
+        OutputStream out,
+        ProgressListener listener,
+        java.util.concurrent.atomic.AtomicBoolean cancelSignal,
+        java.util.concurrent.atomic.AtomicBoolean pauseSignal
+    ) throws Exception {
+        ensureEndpointPinnedBeforeToken(serverIp, port);
+        URL url = validateSameOriginUrl(serverIp, port, downloadUrl);
+        HttpURLConnection conn = null;
+        try {
             conn = (HttpURLConnection) url.openConnection();
             configureSsl(conn);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(30000);
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestProperty("Authorization", "Bearer " + token);
 
             int code = conn.getResponseCode();
@@ -217,13 +248,7 @@ public class WebDavClient {
             }
 
             long totalBytes = conn.getContentLengthLong();
-            File parent = destFile.getParentFile();
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs();
-            }
-
-            try (InputStream in = conn.getInputStream();
-                 FileOutputStream out = new FileOutputStream(tempFile)) {
+            try (InputStream in = conn.getInputStream()) {
                 byte[] buffer = new byte[64 * 1024];
                 long transferred = 0;
                 int read;
@@ -245,18 +270,64 @@ public class WebDavClient {
                 }
                 out.flush();
             }
-
-            if (destFile.exists()) {
-                destFile.delete();
-            }
-            if (!tempFile.renameTo(destFile)) {
-                throw new IllegalStateException("无法写入目标文件：" + destFile.getName());
-            }
-        } catch (Exception e) {
-            if (tempFile.exists()) tempFile.delete();
-            throw e;
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    static URL validateSameOriginUrl(String serverIp, int port, String relativePath) throws Exception {
+        if (serverIp == null || serverIp.trim().isEmpty() || port < 1 || port > 65535) {
+            throw new IllegalArgumentException("Invalid WebDAV server endpoint");
+        }
+        if (relativePath == null || !relativePath.startsWith("/") || relativePath.startsWith("//")) {
+            throw new IllegalArgumentException("Download URL must be a relative path starting with /");
+        }
+        for (int i = 0; i < relativePath.length(); i++) {
+            char c = relativePath.charAt(i);
+            if (c == '@' || c == '\\' || c <= 0x20 || c == 0x7f) {
+                throw new IllegalArgumentException("Download URL contains forbidden characters");
+            }
+        }
+        String pathOnly = relativePath;
+        int q = pathOnly.indexOf('?');
+        if (q >= 0) pathOnly = pathOnly.substring(0, q);
+        int h = pathOnly.indexOf('#');
+        if (h >= 0) pathOnly = pathOnly.substring(0, h);
+        for (String seg : pathOnly.split("/")) {
+            String decoded = java.net.URLDecoder.decode(seg, "UTF-8");
+            if ("..".equals(decoded) || ".".equals(decoded) || decoded.indexOf('/') >= 0 || decoded.indexOf('\\') >= 0) {
+                throw new IllegalArgumentException("Download URL contains traversal segment");
+            }
+        }
+        URL base = new URL("https", serverIp, port, "/");
+        URL url = new URL("https", serverIp, port, relativePath);
+        if (!"https".equalsIgnoreCase(url.getProtocol())
+            || url.getUserInfo() != null
+            || !base.getHost().equalsIgnoreCase(url.getHost())
+            || url.getPort() != port) {
+            throw new IllegalArgumentException("Download URL escapes target origin");
+        }
+        return url;
+    }
+
+    private static File uniqueFile(File dir, String name) {
+        String safe = (name == null || name.trim().isEmpty()) ? "file" : name;
+        File candidate = new File(dir, safe);
+        if (!candidate.exists()) return candidate;
+        int dot = safe.lastIndexOf('.');
+        String stem = dot > 0 ? safe.substring(0, dot) : safe;
+        String ext = dot > 0 ? safe.substring(dot) : "";
+        for (int i = 1; i <= 1000; i++) {
+            File alt = new File(dir, stem + " (" + i + ")" + ext);
+            if (!alt.exists()) return alt;
+        }
+        return new File(dir, stem + "-" + newAuthNonce().substring(0, 8) + ext);
+    }
+
+    private static void ensureEndpointPinnedBeforeToken(String serverIp, int port) {
+        WebDavPinStore store = pinStore;
+        if (store != null && store.get(serverIp, port) == null) {
+            throw new IllegalStateException("桌面端证书尚未通过首次认证固定，请先重新连接认证。");
         }
     }
 
@@ -265,6 +336,7 @@ public class WebDavClient {
     }
 
     public static void uploadFile(String serverIp, int port, String token, String shareId, String subPath, String fileName, InputStream inStream, long length, ProgressListener listener, java.util.concurrent.atomic.AtomicBoolean cancelSignal, java.util.concurrent.atomic.AtomicBoolean pauseSignal) throws Exception {
+        ensureEndpointPinnedBeforeToken(serverIp, port);
         HttpURLConnection conn = null;
         try {
             StringBuilder pathBuilder = new StringBuilder();
@@ -328,6 +400,7 @@ public class WebDavClient {
     }
 
     public static void createDirectory(String serverIp, int port, String token, String shareId, String subPath, String dirName) throws Exception {
+        ensureEndpointPinnedBeforeToken(serverIp, port);
         HttpURLConnection conn = null;
         try {
             StringBuilder pathBuilder = new StringBuilder();
@@ -360,6 +433,7 @@ public class WebDavClient {
     }
 
     public static void deleteItem(String serverIp, int port, String token, String shareId, String subPath, String itemName) throws Exception {
+        ensureEndpointPinnedBeforeToken(serverIp, port);
         HttpURLConnection conn = null;
         try {
             StringBuilder pathBuilder = new StringBuilder();
@@ -392,6 +466,12 @@ public class WebDavClient {
     }
 
     public static void subscribeEvents(String serverIp, int port, String token, EventListener listener, java.util.concurrent.atomic.AtomicBoolean cancelSignal) {
+        try {
+            ensureEndpointPinnedBeforeToken(serverIp, port);
+        } catch (Exception e) {
+            if (listener != null) listener.onError(e);
+            return;
+        }
         HttpURLConnection conn = null;
         try {
             URL url = new URL("https://" + serverIp + ":" + port + "/api/events");

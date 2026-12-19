@@ -1,6 +1,7 @@
 'use strict';
 
 const https = require('https');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const certManager = require('./cert-manager');
@@ -11,6 +12,9 @@ const HANDSHAKE_TIMESTAMP_TOLERANCE_MS = 60 * 1000;
 const HANDSHAKE_NONCE_TTL_MS = 120 * 1000;
 const HANDSHAKE_MAX_BODY_BYTES = 64 * 1024;
 const HANDSHAKE_NONCE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+const MAX_SSE_CLIENTS = 64;
+const MAX_SESSION_TOKENS = 1024;
+const MAX_HANDSHAKE_WINDOWS = 4096;
 
 class DesktopLibraryService {
   constructor({
@@ -29,8 +33,10 @@ class DesktopLibraryService {
     this.usedAuthNonces = new Map(); // deviceId -> Map<nonce, expiresAt>
     this.handshakeWindows = new Map(); // remoteAddress -> { startedAt, count }
     this.sseClients = new Set();
+    this.ssePingIntervals = new Map();
     this.watchers = new Map();
     this.debounceTimers = new Map();
+    this.pendingChangedFiles = new Map();
 
     for (const share of shares) {
       this.addShare(share);
@@ -59,7 +65,7 @@ class DesktopLibraryService {
       readOnly: readOnly === true
     });
     this._watchShare(id, resolvedPath);
-    this._broadcastEvent({ type: 'share-updated', shareId: id, localPath: resolvedPath });
+    this._broadcastEvent('share-updated', { shareId: id });
   }
 
   removeShare(id) {
@@ -76,6 +82,22 @@ class DesktopLibraryService {
     }));
   }
 
+  listPublicShares() {
+    return Array.from(this.shares.values()).map((s) => ({
+      id: s.id,
+      name: s.name,
+      readOnly: s.readOnly
+    }));
+  }
+
+  revokePeerSessions(deviceId) {
+    for (const [token, session] of this.sessionTokens.entries()) {
+      if (session.deviceId === deviceId) {
+        this.sessionTokens.delete(token);
+      }
+    }
+  }
+
   createSessionToken(peerDeviceId, ttlMs = 3600 * 1000) {
     if (!this.trustedPeerStore) throw new Error('TrustedPeerStore not configured');
     const peer = typeof this.trustedPeerStore.getTrustedPeer === 'function'
@@ -86,11 +108,22 @@ class DesktopLibraryService {
       throw new Error(`Device ${peerDeviceId} is not a trusted peer`);
     }
 
-    const token = require('crypto').randomBytes(24).toString('hex');
+    const now = Date.now();
+    if (this.sessionTokens.size >= MAX_SESSION_TOKENS) {
+      for (const [tok, sess] of this.sessionTokens.entries()) {
+        if (now > sess.expiresAt) this.sessionTokens.delete(tok);
+      }
+      if (this.sessionTokens.size >= MAX_SESSION_TOKENS) {
+        const oldest = this.sessionTokens.keys().next().value;
+        if (oldest) this.sessionTokens.delete(oldest);
+      }
+    }
+
+    const token = crypto.randomBytes(24).toString('hex');
     this.sessionTokens.set(token, {
       deviceId: peerDeviceId,
       permissions: Object.assign({}, peer.permissions),
-      expiresAt: Date.now() + ttlMs
+      expiresAt: now + ttlMs
     });
     return token;
   }
@@ -117,7 +150,7 @@ class DesktopLibraryService {
       return null;
     }
 
-    // Verify the peer is still trusted
+    // Verify peer is still trusted AND sync live permissions on every request
     if (this.trustedPeerStore) {
       const peer = typeof this.trustedPeerStore.getTrustedPeer === 'function'
         ? this.trustedPeerStore.getTrustedPeer(session.deviceId)
@@ -127,6 +160,7 @@ class DesktopLibraryService {
         this.sessionTokens.delete(token);
         return null;
       }
+      session.permissions = Object.assign({}, peer.permissions);
     }
 
     return session;
@@ -134,6 +168,11 @@ class DesktopLibraryService {
 
   _consumeHandshakeRequest(remoteAddress) {
     const now = Date.now();
+    if (this.handshakeWindows.size >= MAX_HANDSHAKE_WINDOWS) {
+      for (const [addr, w] of this.handshakeWindows.entries()) {
+        if (now - w.startedAt >= HANDSHAKE_RATE_WINDOW_MS) this.handshakeWindows.delete(addr);
+      }
+    }
     let window = this.handshakeWindows.get(remoteAddress);
     if (!window || now - window.startedAt >= HANDSHAKE_RATE_WINDOW_MS) {
       window = { startedAt: now, count: 0 };
@@ -178,34 +217,60 @@ class DesktopLibraryService {
 
     const { cert, key } = certManager.getOrCreateCert();
     const server = https.createServer({ cert, key, minVersion: 'TLSv1.2' }, (req, res) => this._handleRequest(req, res));
-    this.server = server;
+    server.headersTimeout = 15_000;
+    server.requestTimeout = 120_000;
 
     await new Promise((resolve, reject) => {
+      const onStartupError = (err) => {
+        try { server.close(); } catch (_) {}
+        reject(err);
+      };
+      server.once('error', onStartupError);
       server.listen(port, '0.0.0.0', () => {
+        server.removeListener('error', onStartupError);
+        server.on('error', (err) => {
+          if (this.logger && this.logger.error) this.logger.error('[LibraryService] server error:', err.message);
+        });
+        this.server = server;
         this.port = server.address().port;
         resolve();
       });
-      server.once('error', reject);
     });
 
     return this.port;
   }
 
   async stop() {
-    if (!this.server) return;
-    const server = this.server;
-    this.server = null;
-    this.port = null;
     this.sessionTokens.clear();
     this.usedAuthNonces.clear();
     this.handshakeWindows.clear();
-
-    await new Promise((resolve) => server.close(resolve));
     this._stopWatchers();
+
+    for (const [res, ping] of this.ssePingIntervals.entries()) {
+      clearInterval(ping);
+      try { res.end(); } catch (_) {}
+    }
+    this.ssePingIntervals.clear();
     for (const res of this.sseClients) {
       try { res.end(); } catch (_) {}
     }
     this.sseClients.clear();
+
+    if (!this.server) return;
+    const server = this.server;
+    this.server = null;
+    this.port = null;
+
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      const timer = setTimeout(() => {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        finish();
+      }, 2000);
+      if (timer.unref) timer.unref();
+      server.close(() => { clearTimeout(timer); finish(); });
+    });
   }
 
   _watchShare(shareId, localPath) {
@@ -236,20 +301,31 @@ class DesktopLibraryService {
       clearTimeout(timer);
     }
     this.debounceTimers.clear();
+    this.pendingChangedFiles.clear();
   }
 
   _onLocalFileChanged(shareId, eventType, filename) {
     const key = shareId;
+    let fileSet = this.pendingChangedFiles.get(key);
+    if (!fileSet) {
+      fileSet = new Set();
+      this.pendingChangedFiles.set(key, fileSet);
+    }
+    if (filename) fileSet.add(String(filename));
+
     if (this.debounceTimers.has(key)) {
       clearTimeout(this.debounceTimers.get(key));
     }
     const timer = setTimeout(() => {
       this.debounceTimers.delete(key);
+      const changedFiles = Array.from(this.pendingChangedFiles.get(key) || []);
+      this.pendingChangedFiles.delete(key);
       this._broadcastEvent('change', {
         type: 'change',
         shareId,
         eventType,
-        filename: filename || '',
+        filename: changedFiles[0] || '',
+        filenames: changedFiles,
         timestamp: Date.now()
       });
     }, 300);
@@ -260,7 +336,15 @@ class DesktopLibraryService {
     const payloadStr = JSON.stringify(payload);
     for (const res of this.sseClients) {
       try {
-        res.write(`event: ${eventName}\ndata: ${payloadStr}\n\n`);
+        if (res.writableEnded || res.destroyed) {
+          this.sseClients.delete(res);
+          continue;
+        }
+        const ok = res.write(`event: ${eventName}\ndata: ${payloadStr}\n\n`);
+        if (ok === false && res.writableLength > 512 * 1024) {
+          try { res.end(); } catch (_) {}
+          this.sseClients.delete(res);
+        }
       } catch (_e) {
         this.sseClients.delete(res);
       }
@@ -268,6 +352,11 @@ class DesktopLibraryService {
   }
 
   _handleEventsStream(req, res, session) {
+    if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Too many active event streams' }));
+      return;
+    }
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -282,18 +371,24 @@ class DesktopLibraryService {
       try {
         res.write(': ping\n\n');
       } catch (_e) {
-        clearInterval(pingInterval);
-        this.sseClients.delete(res);
+        cleanup();
       }
     }, 15000);
+    if (pingInterval.unref) pingInterval.unref();
+    this.ssePingIntervals.set(res, pingInterval);
 
     const cleanup = () => {
-      clearInterval(pingInterval);
+      const ping = this.ssePingIntervals.get(res);
+      if (ping) {
+        clearInterval(ping);
+        this.ssePingIntervals.delete(res);
+      }
       this.sseClients.delete(res);
     };
 
     req.on('close', cleanup);
     req.on('end', cleanup);
+    res.on('close', cleanup);
   }
 
   getStatus() {
@@ -306,10 +401,26 @@ class DesktopLibraryService {
   }
 
   _handleRequest(req, res) {
-    const method = req.method.toUpperCase();
-    const url = new URL(req.url, 'http://127.0.0.1');
+    try {
+      this._handleRequestInner(req, res);
+    } catch (err) {
+      if (this.logger && this.logger.error) this.logger.error('[LibraryService] request error:', err && err.message);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Internal Server Error' }));
+      }
+    }
+  }
+
+  _handleRequestInner(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    const rawPathPart = String(req.url || '/').split('?')[0].split('#')[0];
+    let decodedRawPath;
+    let url;
     let pathname;
     try {
+      decodedRawPath = decodeURIComponent(rawPathPart || '/');
+      url = new URL(req.url || '/', 'http://127.0.0.1');
       pathname = decodeURIComponent(url.pathname || '/');
     } catch (_err) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -317,7 +428,12 @@ class DesktopLibraryService {
       return;
     }
 
-    if (req.url.includes('..') || req.url.includes('%2e%2e') || req.url.includes('%2E%2E')) {
+    const rawSegments = decodedRawPath.split('/').concat(pathname.split('/'));
+    if (
+      rawSegments.some((seg) => seg === '..' || seg === '.') ||
+      decodedRawPath.includes('\\') || decodedRawPath.includes('\0') ||
+      pathname.includes('\\') || pathname.includes('\0')
+    ) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Path traversal forbidden' }));
       return;
@@ -455,7 +571,7 @@ class DesktopLibraryService {
 
     if (pathname === '/api/shares' && method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, shares: this.listShares() }));
+      res.end(JSON.stringify({ ok: true, shares: this.listPublicShares() }));
       return;
     }
 
@@ -523,7 +639,7 @@ class DesktopLibraryService {
         return this._handleRootPropfind(req, res, urlPrefix);
       } else if (method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ shares: this.listShares() }));
+        res.end(JSON.stringify({ shares: this.listPublicShares() }));
         return;
       } else {
         res.writeHead(405, { 'Allow': 'PROPFIND, GET, OPTIONS' });
@@ -710,19 +826,41 @@ class DesktopLibraryService {
   _isPathWithinShare(targetPath, shareLocalPath) {
     try {
       const realShare = fs.realpathSync(shareLocalPath);
-      // For paths that don't exist yet (e.g., PUT/MKCOL), check the nearest existing ancestor
-      let checkPath = targetPath;
-      while (!fs.existsSync(checkPath)) {
-        const parent = path.dirname(checkPath);
-        if (parent === checkPath) break; // reached root
-        checkPath = parent;
+      const resolvedTarget = path.resolve(targetPath);
+      const rel = path.relative(path.resolve(shareLocalPath), resolvedTarget);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+
+      // Walk every existing segment using lstatSync so dangling symlinks are caught and rejected.
+      let cursor = path.resolve(shareLocalPath);
+      const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+      for (const seg of segments) {
+        cursor = path.join(cursor, seg);
+        let st;
+        try {
+          st = fs.lstatSync(cursor);
+        } catch (err) {
+          if (err && err.code === 'ENOENT') return true; // parent verified, leaf does not exist yet
+          return false;
+        }
+        if (st.isSymbolicLink()) {
+          // Reject dangling symlinks or symlinks resolving outside share root.
+          try {
+            const realLink = fs.realpathSync(cursor);
+            const linkRel = path.relative(realShare, realLink);
+            if (linkRel.startsWith('..') || path.isAbsolute(linkRel)) return false;
+          } catch (_) {
+            return false;
+          }
+        }
       }
-      const realTarget = fs.realpathSync(checkPath);
-      const relative = path.relative(realShare, realTarget);
-      return !relative.startsWith('..') && !path.isAbsolute(relative);
+      return true;
     } catch (_e) {
       return false;
     }
+  }
+
+  _isShareRootPath(targetPath, share) {
+    return path.resolve(targetPath).toLowerCase() === path.resolve(share.localPath).toLowerCase();
   }
 
   _handleGet(req, targetPath, isHeadOnly, res) {
@@ -740,12 +878,27 @@ class DesktopLibraryService {
     }
 
     const rangeHeader = req && req.headers ? req.headers['range'] : null;
-    if (rangeHeader && rangeHeader.startsWith('bytes=')) {
-      const parts = rangeHeader.slice(6).split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] && parts[1].length > 0 ? parseInt(parts[1], 10) : stat.size - 1;
+    if (typeof rangeHeader === 'string' && /^bytes=(\d*)-(\d*)$/.test(rangeHeader.trim())) {
+      const m = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/);
+      let start;
+      let end;
+      if (m[1] === '' && m[2] !== '') {
+        // Suffix byte range: bytes=-N
+        const suffixLen = parseInt(m[2], 10);
+        if (suffixLen > 0 && stat.size > 0) {
+          start = Math.max(0, stat.size - suffixLen);
+          end = stat.size - 1;
+        } else {
+          start = -1; end = -1;
+        }
+      } else if (m[1] !== '') {
+        start = parseInt(m[1], 10);
+        end = m[2] !== '' ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
+      } else {
+        start = -1; end = -1;
+      }
 
-      if (!isNaN(start) && start >= 0 && start <= end && end < stat.size) {
+      if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start <= end && end < stat.size) {
         const chunkSize = (end - start) + 1;
         res.writeHead(206, {
           'Content-Range': `bytes ${start}-${end}/${stat.size}`,
@@ -813,6 +966,12 @@ class DesktopLibraryService {
       return;
     }
 
+    if (this._isShareRootPath(targetPath, share)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: Cannot overwrite share root' }));
+      return;
+    }
+
     const baseName = path.basename(targetPath);
     if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i.test(baseName) || /[<>:"|?*\x00-\x1F]/.test(baseName)) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -833,34 +992,70 @@ class DesktopLibraryService {
         fs.mkdirSync(dir, { recursive: true });
       } catch (err) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Failed to create parent directory: ${err.message}` }));
+        res.end(JSON.stringify({ error: 'Failed to create parent directory' }));
         return;
       }
     }
 
+    const tempPath = path.join(dir, `.nt-upload-${crypto.randomUUID()}.tmp`);
     let totalBytes = 0;
     let oversized = false;
-    const writeStream = fs.createWriteStream(targetPath, { flags: 'wx' });
+    let aborted = false;
+    let published = false;
+    const cleanupTemp = () => {
+      if (published) return;
+      try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (_) {}
+    };
+    const writeStream = fs.createWriteStream(tempPath, { flags: 'wx', mode: 0o600 });
 
     req.on('data', (chunk) => {
+      if (oversized || aborted) return;
       totalBytes += chunk.length;
       if (totalBytes > MAX_UPLOAD_BYTES) {
         oversized = true;
-        req.destroy();
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Payload Too Large: Upload exceeds maximum size limit' }));
+        }
         writeStream.destroy();
-        try { fs.unlinkSync(targetPath); } catch (_) {}
+        cleanupTemp();
+        req.destroy();
       }
+    });
+
+    req.on('aborted', () => {
+      aborted = true;
+      writeStream.destroy();
+      cleanupTemp();
     });
 
     req.pipe(writeStream);
 
     writeStream.on('finish', () => {
-      if (oversized) return; // already responded 413 while draining
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'created', path: targetPath }));
+      if (oversized || aborted || res.headersSent) {
+        cleanupTemp();
+        return;
+      }
+      try {
+        fs.linkSync(tempPath, targetPath);
+        published = true;
+        try { fs.unlinkSync(tempPath); } catch (_) {}
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'created', name: baseName }));
+      } catch (err) {
+        cleanupTemp();
+        if (err && err.code === 'EEXIST') {
+          res.writeHead(412, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Precondition Failed: File already exists' }));
+        } else {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Failed to finalize uploaded file' }));
+        }
+      }
     });
 
-    writeStream.on('error', (err) => {
+    writeStream.on('error', () => {
+      cleanupTemp();
       if (res.headersSent) return;
       if (oversized) {
         res.writeHead(413, { 'Content-Type': 'application/json' });
@@ -868,15 +1063,13 @@ class DesktopLibraryService {
         return;
       }
       res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: `Failed to write file: ${err.message}` }));
+      res.end(JSON.stringify({ error: 'Failed to write file' }));
     });
 
     req.on('error', () => {
-      if (res.headersSent) return;
-      if (oversized) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Payload Too Large: Upload exceeds maximum size limit' }));
-      }
+      aborted = true;
+      writeStream.destroy();
+      cleanupTemp();
     });
   }
 
@@ -889,6 +1082,11 @@ class DesktopLibraryService {
     if (!session.permissions || !session.permissions.libraryUpload) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Forbidden: Peer lacks libraryUpload permission' }));
+      return;
+    }
+    if (this._isShareRootPath(targetPath, share)) {
+      res.writeHead(405, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Share root already exists' }));
       return;
     }
     const baseName = path.basename(targetPath);
@@ -923,6 +1121,11 @@ class DesktopLibraryService {
       res.end(JSON.stringify({ error: 'Forbidden: Peer lacks libraryUpload permission' }));
       return;
     }
+    if (this._isShareRootPath(targetPath, share)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: Cannot delete share root directory' }));
+      return;
+    }
     if (!fs.existsSync(targetPath)) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Resource not found' }));
@@ -934,7 +1137,7 @@ class DesktopLibraryService {
       res.end();
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: `Failed to delete resource: ${err.message}` }));
+      res.end(JSON.stringify({ error: 'Failed to delete resource' }));
     }
   }
 
@@ -942,8 +1145,16 @@ class DesktopLibraryService {
     const destination = req.headers['destination'];
     if (!destination) return null;
     let destUrl;
-    try { destUrl = new URL(destination, 'http://127.0.0.1'); } catch { return null; }
-    let destPathname = decodeURIComponent(destUrl.pathname || '/');
+    let destPathname;
+    try {
+      destUrl = new URL(destination, 'http://127.0.0.1');
+      destPathname = decodeURIComponent(destUrl.pathname || '/');
+    } catch {
+      return { error: 'Malformed Destination header', status: 400 };
+    }
+    if (destPathname.split('/').some((seg) => seg === '..' || seg === '.') || destPathname.includes('\\') || destPathname.includes('\0')) {
+      return { error: 'Path traversal forbidden', status: 403 };
+    }
     if (destPathname.startsWith('/webdav/')) destPathname = destPathname.slice(7);
     else if (destPathname === '/webdav') destPathname = '/';
     const parts = destPathname.slice(1).split('/');
@@ -953,6 +1164,7 @@ class DesktopLibraryService {
     if (!destShare) return { error: 'Destination share not found', status: 404 };
     if (destShare !== share) return { error: 'Cross-share copy/move is not supported', status: 403 };
     const destPath = path.resolve(destShare.localPath, destSubPath);
+    if (this._isShareRootPath(destPath, destShare)) return { error: 'Forbidden: Cannot target share root', status: 403 };
     const relative = path.relative(destShare.localPath, destPath);
     if (relative.startsWith('..') || path.isAbsolute(relative)) return { error: 'Path traversal forbidden', status: 403 };
     if (!this._isPathWithinShare(destPath, destShare.localPath)) return { error: 'Path traversal forbidden: symlink escape detected', status: 403 };
@@ -968,6 +1180,11 @@ class DesktopLibraryService {
     if (!session.permissions || !session.permissions.libraryUpload) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Forbidden: Peer lacks libraryUpload permission' }));
+      return;
+    }
+    if (this._isShareRootPath(targetPath, share)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: Cannot copy share root directory' }));
       return;
     }
     if (!fs.existsSync(targetPath)) {
@@ -987,21 +1204,28 @@ class DesktopLibraryService {
       return;
     }
     const { destPath } = dest;
+    const relToSrc = path.relative(path.resolve(targetPath), path.resolve(destPath));
+    if (relToSrc === '' || (!relToSrc.startsWith('..') && !path.isAbsolute(relToSrc))) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: Cannot copy a directory into itself' }));
+      return;
+    }
     // Keep the no-overwrite policy consistent with PUT: an explicit
     // `Overwrite: T` header is required to replace an existing destination.
     const overwrite = (req.headers['overwrite'] || 'F').toUpperCase();
-    if (overwrite === 'F' && fs.existsSync(destPath)) {
+    const destExisted = fs.existsSync(destPath);
+    if (overwrite === 'F' && destExisted) {
       res.writeHead(412, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Precondition Failed: Destination exists and Overwrite is F' }));
       return;
     }
     try {
       fs.cpSync(targetPath, destPath, { recursive: true, force: true });
-      res.writeHead(fs.existsSync(destPath) && overwrite === 'T' ? 204 : 201, { 'Content-Type': 'application/json' });
+      res.writeHead(destExisted && overwrite === 'T' ? 204 : 201, { 'Content-Type': 'application/json' });
       res.end();
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: `Failed to copy resource: ${err.message}` }));
+      res.end(JSON.stringify({ error: 'Failed to copy resource' }));
     }
   }
 
@@ -1014,6 +1238,11 @@ class DesktopLibraryService {
     if (!session.permissions || !session.permissions.libraryUpload) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Forbidden: Peer lacks libraryUpload permission' }));
+      return;
+    }
+    if (this._isShareRootPath(targetPath, share)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: Cannot move share root directory' }));
       return;
     }
     if (!fs.existsSync(targetPath)) {
@@ -1058,24 +1287,7 @@ class DesktopLibraryService {
   }
 
   close() {
-    return new Promise((resolve) => {
-      for (const timer of this.debounceTimers.values()) clearTimeout(timer);
-      this.debounceTimers.clear();
-      for (const id of Array.from(this.shares.keys())) this._unwatchShare(id);
-      for (const client of this.sseClients) {
-        try { client.end(); } catch (_) {}
-      }
-      this.sseClients.clear();
-      if (this.server) {
-        this.server.close(() => {
-          this.server = null;
-          this.port = null;
-          resolve();
-        });
-      } else {
-        resolve();
-      }
-    });
+    return this.stop();
   }
 }
 
