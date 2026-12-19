@@ -13,6 +13,23 @@ const PEER_TTL_MS = 10000;
 const MAX_ANNOUNCEMENT_BYTES = 16 * 1024;
 const MAX_DEVICE_NAME_LENGTH = 128;
 const MAX_PUBLIC_KEY_LENGTH = 4096;
+const MAX_PEERS = 256;
+const MAX_CLOCK_SKEW_MS = 60 * 1000;
+
+function announcementSigningPayload(payload) {
+  const encodedName = Buffer.from(String(payload.deviceName || ''), 'utf8').toString('base64');
+  return [
+    'nearby-transfer-v1-announce',
+    String(payload.protocolVersion),
+    String(payload.deviceId),
+    encodedName,
+    String(payload.port),
+    String(payload.signingPublicKey),
+    String(payload.encryptionPublicKey),
+    String(payload.fingerprint),
+    String(payload.timestamp)
+  ].join('\n');
+}
 
 class Discovery extends EventEmitter {
   constructor(options) {
@@ -74,7 +91,7 @@ class Discovery extends EventEmitter {
     }
     this._checkAndReconfigureInterfaces();
 
-    const payload = Buffer.from(JSON.stringify({
+    const body = {
       app: APP_ID,
       protocolVersion: PROTOCOL_VERSION,
       type: 'announce',
@@ -85,7 +102,15 @@ class Discovery extends EventEmitter {
       encryptionPublicKey: this.device.encryptionPublicKey,
       fingerprint: this.device.fingerprint,
       timestamp: Date.now()
-    }));
+    };
+    if (this.device.signingPrivateKey) {
+      body.signature = crypto.sign(
+        null,
+        Buffer.from(announcementSigningPayload(body), 'utf8'),
+        crypto.createPrivateKey(this.device.signingPrivateKey)
+      ).toString('base64');
+    }
+    const payload = Buffer.from(JSON.stringify(body));
 
     const interfaces = this.multicastInterfaces;
     if (interfaces.length === 0) {
@@ -150,6 +175,10 @@ class Discovery extends EventEmitter {
       return;
     }
 
+    if (!this.peers.has(payload.deviceId) && this.peers.size >= MAX_PEERS) {
+      return;
+    }
+
     const peer = {
       deviceId: payload.deviceId,
       deviceName: payload.deviceName,
@@ -195,10 +224,27 @@ function isValidAnnouncement(payload, localDeviceId) {
     !isValidPort(payload.port) ||
     !isNonEmptyBoundedString(payload.signingPublicKey, MAX_PUBLIC_KEY_LENGTH) ||
     !isNonEmptyBoundedString(payload.encryptionPublicKey, MAX_PUBLIC_KEY_LENGTH) ||
-    !isNonEmptyBoundedString(payload.fingerprint, 64)) {
+    !isNonEmptyBoundedString(payload.fingerprint, 64) ||
+    !isNonEmptyBoundedString(payload.signature, 256)) {
     return false;
   }
-  return isIdentityConsistent(payload) && hasExpectedKeyTypes(payload);
+  if (!Number.isSafeInteger(payload.timestamp) || Math.abs(Date.now() - payload.timestamp) > MAX_CLOCK_SKEW_MS) {
+    return false;
+  }
+  return isIdentityConsistent(payload) && hasExpectedKeyTypes(payload) && hasValidSignature(payload);
+}
+
+function hasValidSignature(payload) {
+  try {
+    return crypto.verify(
+      null,
+      Buffer.from(announcementSigningPayload(payload), 'utf8'),
+      crypto.createPublicKey(payload.signingPublicKey),
+      Buffer.from(payload.signature, 'base64')
+    );
+  } catch (_error) {
+    return false;
+  }
 }
 
 function isNonEmptyBoundedString(value, maxLength) {
@@ -233,5 +279,6 @@ function hasExpectedKeyTypes(payload) {
 
 module.exports = {
   Discovery,
-  DISCOVERY_PORT
+  DISCOVERY_PORT,
+  announcementSigningPayload
 };

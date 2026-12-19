@@ -1,10 +1,12 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
+const crypto = require('crypto');
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { loadOrCreateDevice, updateDeviceConfig, toPublicDevice } = require('./core/config');
 const { Discovery } = require('./core/discovery');
 const { TransferServer } = require('./core/server');
-const { ensureSafeDirectory, walkDirectory } = require('./core/path-utils');
+const { ensureSafeDirectory, walkDirectoryAsync } = require('./core/path-utils');
 const { sendFile } = require('./core/transfer');
 const { TrustedPeerStore } = require('./v2/trusted-peer-store');
 const { PairingSessionStore } = require('./v2/pairing-session-store');
@@ -29,7 +31,46 @@ let v2LanService = null;
 let saveDirectory = null;
 let selectedFilePath = null;
 let selectedFilePaths = [];
+let isSendingBatch = false;
+let batchCancelled = false;
+let isQuitting = false;
 const activeTransferControllers = new Map();
+const allowedOpenPaths = new Set();
+
+function recordAllowedPath(filePath) {
+  if (!filePath || typeof filePath !== 'string') return;
+  if (filePath.startsWith('\\\\') || filePath.startsWith('//')) return;
+  allowedOpenPaths.add(path.resolve(filePath));
+  if (allowedOpenPaths.size > 500) {
+    const oldest = allowedOpenPaths.values().next().value;
+    if (oldest) allowedOpenPaths.delete(oldest);
+  }
+}
+
+function getLocalLanIp() {
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const name of Object.keys(ifaces)) {
+      for (const info of ifaces[name] || []) {
+        if (info.family === 'IPv4' && !info.internal && !info.address.startsWith('169.254.')) {
+          return info.address;
+        }
+      }
+    }
+  } catch (_e) {}
+  return '127.0.0.1';
+}
+
+function cleanupOrphanPartFiles(dir) {
+  if (!dir) return;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (name.includes('.part-')) {
+        try { fs.rmSync(path.join(dir, name), { force: true }); } catch (_) {}
+      }
+    }
+  } catch (_) {}
+}
 
 function appendMainErrorLog(prefix, error) {
   try {
@@ -51,8 +92,9 @@ process.on('unhandledRejection', (err) => {
 
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
-  createWindow();
   await startCore();
+  createWindow();
+  emitState();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -63,7 +105,7 @@ app.whenReady().then(async () => {
 }).catch((error) => {
   appendMainErrorLog('MAIN ERROR: ', error);
   console.error('MAIN ERROR:', error);
-  dialog.showErrorBox('附近传输启动失败', error.stack || error.message);
+  dialog.showErrorBox('附近传输启动失败', '服务初始化失败，请查看应用日志以了解详情。\n' + (error && error.message ? error.message : ''));
   app.quit();
 });
 
@@ -73,33 +115,57 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (isQuitting) return;
+  isQuitting = true;
+  event.preventDefault();
+  for (const ctrl of activeTransferControllers.values()) {
+    try { if (ctrl && typeof ctrl.cancel === 'function') ctrl.cancel(); } catch (_) {}
+  }
+  activeTransferControllers.clear();
+
+  const stopTasks = [];
   if (desktopLibraryService) {
-    desktopLibraryService.stop().catch(() => { });
+    const svc = desktopLibraryService;
     desktopLibraryService = null;
+    stopTasks.push(svc.stop().catch(() => {}));
   }
   if (v2LanService) {
-    v2LanService.stop().catch(() => { });
+    const svc = v2LanService;
     v2LanService = null;
+    stopTasks.push(svc.stop().catch(() => {}));
   }
   if (discovery) {
-    discovery.stop();
+    try { discovery.stop(); } catch (_) {}
+    discovery = null;
   }
   if (transferServer) {
-    transferServer.stop();
+    try { transferServer.stop(); } catch (_) {}
+    transferServer = null;
   }
-  if (pairingSessionStore) {
-    pairingSessionStore.close();
+
+  const closeStores = () => {
+    for (const store of [pairingSessionStore, transferJobStore, trustedPeerStore]) {
+      try { if (store && typeof store.close === 'function') store.close(); } catch (_) {}
+    }
     pairingSessionStore = null;
-  }
-  if (transferJobStore) {
-    transferJobStore.close();
     transferJobStore = null;
-  }
-  if (trustedPeerStore) {
-    trustedPeerStore.close();
     trustedPeerStore = null;
-  }
+  };
+
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    closeStores();
+    app.exit(0);
+  };
+  const guard = setTimeout(finish, 3000);
+  if (guard.unref) guard.unref();
+  Promise.allSettled(stopTasks).then(() => {
+    clearTimeout(guard);
+    finish();
+  });
 });
 
 ipcMain.handle('get-state', () => buildState());
@@ -199,9 +265,11 @@ ipcMain.handle('select-dropped-files', async (_event, filePaths) => {
   const validFiles = [];
   for (const fp of filePaths) {
     try {
-      const stat = await fs.promises.stat(fp);
+      const stat = await fs.promises.lstat(fp);
+      if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
-        walkDirectory(fp, validFiles);
+        const nested = await walkDirectoryAsync(fp);
+        for (const item of nested) validFiles.push(item);
       } else if (stat.isFile()) {
         validFiles.push({ path: fp, name: path.basename(fp), size: stat.size });
       }
@@ -242,44 +310,70 @@ ipcMain.handle('select-dropped-file', async (_event, filePath) => {
 });
 
 ipcMain.handle('send-selected-file-to-peer', async (_event, deviceId) => {
-  if (!selectedFilePaths || selectedFilePaths.length === 0) {
-    if (selectedFilePath) selectedFilePaths = [selectedFilePath];
-    else return { ok: false, error: '请先选择文件' };
+  if (isSendingBatch) {
+    return { ok: false, error: currentLanguage === 'zh' ? '已有发送任务进行中' : 'A transfer batch is already in progress' };
   }
+  const snapshot = (selectedFilePaths && selectedFilePaths.length > 0)
+    ? selectedFilePaths.slice()
+    : (selectedFilePath ? [selectedFilePath] : []);
+  if (snapshot.length === 0) {
+    return { ok: false, error: currentLanguage === 'zh' ? '请先选择文件' : 'Please select a file first' };
+  }
+
+  isSendingBatch = true;
+  batchCancelled = false;
   let successCount = 0;
   let failCount = 0;
+  let cancelCount = 0;
   let lastError = null;
-  const total = selectedFilePaths.length;
+  const total = snapshot.length;
 
-  for (let i = 0; i < total; i++) {
-    const fp = selectedFilePaths[i];
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('batch-progress', {
-        current: i + 1,
-        total,
-        name: require('path').basename(fp)
-      });
+  try {
+    for (let i = 0; i < total; i++) {
+      if (batchCancelled) {
+        cancelCount += (total - i);
+        break;
+      }
+      const fp = snapshot[i];
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('batch-progress', {
+          current: i + 1,
+          total,
+          name: path.basename(fp)
+        });
+      }
+      const result = await sendFileToPeer(deviceId, fp);
+      if (result.cancelled) {
+        cancelCount++;
+        batchCancelled = true;
+        cancelCount += (total - i - 1);
+        break;
+      } else if (result.ok) {
+        successCount++;
+      } else {
+        failCount++;
+        lastError = result.error;
+      }
     }
-    const result = await sendFileToPeer(deviceId, fp);
-    if (result.ok) {
-      successCount++;
-    } else {
-      failCount++;
-      lastError = result.error;
-    }
+  } finally {
+    isSendingBatch = false;
   }
 
+  if (cancelCount > 0) {
+    return { ok: false, cancelled: true, total, successCount, cancelCount, failCount, error: currentLanguage === 'zh' ? '已取消发送' : 'Transfer cancelled' };
+  }
   if (failCount === 0) {
-    return { ok: true };
+    return { ok: true, total, successCount, cancelCount: 0, failCount: 0 };
   } else if (successCount === 0) {
-    return { ok: false, error: lastError || '全部文件发送失败' };
+    return { ok: false, total, successCount, cancelCount: 0, failCount, error: lastError || (currentLanguage === 'zh' ? '全部文件发送失败' : 'All files failed') };
   } else {
-    return { ok: false, error: `部分发送失败 (成功 ${successCount}，失败 ${failCount})` };
+    return { ok: false, total, successCount, cancelCount: 0, failCount, error: currentLanguage === 'zh' ? `部分发送失败 (成功 ${successCount}，失败 ${failCount})` : `Partially failed (${successCount} succeeded, ${failCount} failed)` };
   }
 });
 
 ipcMain.handle('cancel-transfer', async (_event, transferId) => {
   let handled = false;
+  batchCancelled = true;
   const ctrl = activeTransferControllers.get(transferId);
   if (ctrl && typeof ctrl.cancel === 'function') {
     ctrl.cancel();
@@ -314,11 +408,23 @@ ipcMain.handle('resume-transfer', async (_event, transferId) => {
 });
 
 ipcMain.handle('open-transfer-folder', async (_event, filePath) => {
-  if (filePath && typeof filePath === 'string') {
-    shell.showItemInFolder(filePath);
-    return { ok: true };
+  if (!filePath || typeof filePath !== 'string') {
+    return { ok: false, error: '文件路径无效' };
   }
-  return { ok: false, error: '文件路径无效' };
+  if (filePath.startsWith('\\\\') || filePath.startsWith('//')) {
+    return { ok: false, error: '拒绝打开网络共享路径' };
+  }
+  const resolved = path.resolve(filePath);
+  const saveRoot = saveDirectory ? path.resolve(saveDirectory) : null;
+  const insideSaveDir = saveRoot && !path.relative(saveRoot, resolved).startsWith('..') && !path.isAbsolute(path.relative(saveRoot, resolved));
+  if (!allowedOpenPaths.has(resolved) && !insideSaveDir) {
+    return { ok: false, error: '仅允许打开已记录的传输文件目录' };
+  }
+  if (!fs.existsSync(resolved)) {
+    return { ok: false, error: '目标文件已不存在' };
+  }
+  shell.showItemInFolder(resolved);
+  return { ok: true };
 });
 
 let currentTransferProtocol = 'v2-stream';
@@ -373,7 +479,7 @@ ipcMain.handle('choose-and-send', async (_event, deviceId) => {
   }
 
   const result = await dialog.showOpenDialog(mainWindow, {
-    title: '选择要发送的文件',
+    title: currentLanguage === 'zh' ? '选择要发送的文件' : 'Choose File to Send',
     properties: ['openFile']
   });
   if (result.canceled || result.filePaths.length === 0) {
@@ -426,8 +532,8 @@ async function describeFileForRenderer(filePath) {
   }
 
   try {
-    const stat = await require('fs').promises.stat(filePath);
-    if (!stat.isFile()) {
+    const stat = await fs.promises.lstat(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
       return { ok: false, error: '只能发送普通文件' };
     }
     return {
@@ -478,19 +584,27 @@ async function sendFileToPeer(deviceId, filePath) {
         activeTransferControllers.set(ctrl.transferId, ctrl);
       },
       onTransferEvent: (event) => {
+        if (event && event.savePath && event.status === 'completed') recordAllowedPath(event.savePath);
         if (['completed', 'failed', 'cancelled', 'rejected'].includes(event.status)) {
           activeTransferControllers.delete(event.transferId);
         }
         emitTransferEvent(event);
       }
     });
+    if (transferResult && transferResult.cancelled) {
+      return { ok: false, cancelled: true, error: currentLanguage === 'zh' ? '用户已主动取消传输' : 'Transfer cancelled' };
+    }
+    if (transferResult && transferResult.ok === false) {
+      return { ok: false, error: toUserError(transferResult.error) };
+    }
+    recordAllowedPath(filePath);
     return { ok: true, result: transferResult };
   } catch (error) {
     if (error.message === 'Receiver rejected the transfer' || error.message === '用户已主动取消传输') {
-      return { ok: false, error: toUserError(error.message) };
+      return { ok: false, cancelled: error.message === '用户已主动取消传输', error: toUserError(error.message) };
     }
     emitTransferEvent({
-      transferId: 'send-error',
+      transferId: `send-error-${crypto.randomUUID()}`,
       direction: 'send',
       status: 'failed',
       peer,
@@ -542,7 +656,12 @@ async function startCore() {
       readOnly: !activeShareWritable
     }]
   });
-  registerLibraryServiceIpcHandlers(ipcMain, desktopLibraryService, { dialog, shell, userDataDir });
+  registerLibraryServiceIpcHandlers(ipcMain, desktopLibraryService, {
+    dialog,
+    shell,
+    userDataDir,
+    getLanIp: getLocalLanIp
+  });
   let libraryPort = 56578;
   try {
     libraryPort = await desktopLibraryService.start(56578);
@@ -550,16 +669,23 @@ async function startCore() {
     libraryPort = await desktopLibraryService.start(0);
   }
 
-  desktopPairingApi = createDesktopPairingApi({ device, trustedPeerStore, pairingSessionStore });
+  desktopPairingApi = createDesktopPairingApi({
+    device,
+    trustedPeerStore,
+    pairingSessionStore,
+    onPeerChanged: (peerDeviceId) => {
+      if (desktopLibraryService) desktopLibraryService.revokePeerSessions(peerDeviceId);
+    }
+  });
   registerPairingIpcHandlers(ipcMain, desktopPairingApi);
   v2LanService = new LanService({ device, pairingApi: desktopPairingApi, capabilities: ['pairing', 'transfer', 'library'], enableDiscovery: true });
   v2LanService.on('peers', (peers) => sendToRenderer('v2-peers', peers.map(toPublicV2Peer)));
   v2LanService.on('pairing-session', (session) => sendToRenderer('v2-pairing-session', session));
   v2LanService.on('error', (error) => emitTransferEvent({
-    transferId: 'v2-discovery-error', direction: 'system', status: 'failed', error: error.message
+    transferId: `v2-discovery-error-${crypto.randomUUID()}`, direction: 'system', status: 'failed', error: error.message
   }));
   v2LanService.on('protocol-error', ({ error }) => emitTransferEvent({
-    transferId: 'v2-protocol-error', direction: 'system', status: 'failed', error: 'v2 pairing message rejected: ' + error.message
+    transferId: `v2-protocol-error-${crypto.randomUUID()}`, direction: 'system', status: 'failed', error: 'v2 pairing message rejected: ' + error.message
   }));
   registerLanServiceIpcHandlers(ipcMain, v2LanService);
   registerTransferJobIpcHandlers(
@@ -567,6 +693,7 @@ async function startCore() {
     createDesktopTransferJobApi({ transferJobStore })
   );
   initializeSaveDirectory();
+  cleanupOrphanPartFiles(saveDirectory);
   transferServer = new TransferServer({
     device,
     saveDirectory,
@@ -677,22 +804,35 @@ async function confirmIncomingTransfer(incoming) {
   });
 
   let settled = false;
+  let timedOut = false;
+  let timer = null;
   const timeoutPromise = new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      if (!settled) { settled = true; resolve({ response: 1 }); }
+    timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        timedOut = true;
+        emitTransferEvent({
+          transferId: incoming.transferId,
+          direction: 'receive',
+          status: 'expired',
+          sender: incoming.sender,
+          file: incoming.file,
+          bytes: 0,
+          total: incoming.file.size,
+          error: isZh ? '接收请求已超时自动拒绝' : 'Incoming request timed out and was declined'
+        });
+        resolve({ response: 1 });
+      }
     }, TIMEOUT_MS);
     if (typeof timer.unref === 'function') timer.unref();
   });
 
+  dialogPromise.then(() => {}, () => {});
   const result = await Promise.race([dialogPromise, timeoutPromise]);
+  if (timer) clearTimeout(timer);
+  if (!settled) settled = true;
 
-  if (!settled) {
-    settled = true;
-    // The MessageBox may still be visible; ignore its eventual resolution.
-    dialogPromise.then(() => {}, () => {});
-  }
-
-  return { accepted: result.response === 0 };
+  return { accepted: !timedOut && result.response === 0 };
 }
 
 function buildState() {
@@ -709,6 +849,7 @@ function emitState() {
 }
 
 function emitTransferEvent(event) {
+  if (event && event.savePath && event.status === 'completed') recordAllowedPath(event.savePath);
   sendToRenderer('transfer-event', Object.assign({ timestamp: Date.now() }, event));
 }
 

@@ -62,6 +62,7 @@ async function main() {
     assert.deepStrictEqual(fs.readFileSync(savedPath), source);
     assert(events.some((event) => event.status === 'completed'));
 
+    await assertInvalidTransferIdRejected({ sender, port });
     await assertSenderDeviceIdRejected({ sender, port });
     await assertStrictTransferRequestValidation({ sender, port });
     await assertOversizedUploadRejected({ sender, receiver, port, saveDir, events });
@@ -104,11 +105,18 @@ async function assertSymlinkSendSourceRejected(options) {
   );
 }
 
+async function assertInvalidTransferIdRejected(options) {
+  const payload = createSignedRequest(options.sender, 'not-a-valid-uuid');
+  const result = await postJsonWithStatus(options.port, '/transfer/request', payload);
+  assert.strictEqual(result.statusCode, 400);
+  assert.strictEqual(result.body.error, 'Invalid transfer ID');
+}
+
 async function assertStrictTransferRequestValidation(options) {
   for (const [transferId, mutate, expectedError] of [
-    ['unsupported-protocol-smoke-test', (payload) => { payload.protocolVersion = 2; }, 'Unsupported protocol version'],
-    ['fractional-size-smoke-test', (payload) => { payload.file.size = 0.5; }, 'Invalid file size'],
-    ['unsafe-size-smoke-test', (payload) => { payload.file.size = Number.MAX_SAFE_INTEGER + 1; }, 'Invalid file size']
+    [crypto.randomUUID(), (payload) => { payload.protocolVersion = 2; }, 'Unsupported protocol version'],
+    [crypto.randomUUID(), (payload) => { payload.file.size = 0.5; }, 'Invalid file size'],
+    [crypto.randomUUID(), (payload) => { payload.file.size = Number.MAX_SAFE_INTEGER + 1; }, 'Invalid file size']
   ]) {
     const payload = createSignedRequest(options.sender, transferId);
     mutate(payload);
@@ -120,7 +128,7 @@ async function assertStrictTransferRequestValidation(options) {
 }
 
 async function assertSenderDeviceIdRejected(options) {
-  const transferId = 'sender-device-id-smoke-test';
+  const transferId = crypto.randomUUID();
   const ephemeral = createX25519KeyPair();
   const requestPayload = {
     protocolVersion: 1,
@@ -146,7 +154,7 @@ async function assertSenderDeviceIdRejected(options) {
 }
 
 async function assertOversizedUploadRejected(options) {
-  const transferId = 'oversized-upload-smoke-test';
+  const transferId = crypto.randomUUID();
   const ephemeral = createX25519KeyPair();
   const payload = Buffer.from('aa');
   const declared = Buffer.from('a');
@@ -180,8 +188,8 @@ async function assertOversizedUploadRejected(options) {
 }
 
 async function assertConcurrentSameNameTransfers(options) {
-  const first = createEncryptedTransfer(options, 'same-name-transfer-1', 'same-name.txt', Buffer.from('first'));
-  const second = createEncryptedTransfer(options, 'same-name-transfer-2', 'same-name.txt', Buffer.from('second'));
+  const first = createEncryptedTransfer(options, crypto.randomUUID(), 'same-name.txt', Buffer.from('first'));
+  const second = createEncryptedTransfer(options, crypto.randomUUID(), 'same-name.txt', Buffer.from('second'));
   const decisions = await Promise.all([
     postJson(options.port, '/transfer/request', first.requestPayload),
     postJson(options.port, '/transfer/request', second.requestPayload)
@@ -231,9 +239,9 @@ async function assertTransferRequestRateLimit(options) {
 
   try {
     const port = await server.start(0);
-    const first = await postJsonWithStatus(port, '/transfer/request', createSignedRequest(options.sender, 'rate-limit-1'));
-    const second = await postJsonWithStatus(port, '/transfer/request', createSignedRequest(options.sender, 'rate-limit-2'));
-    const blocked = await postJsonWithStatus(port, '/transfer/request', createSignedRequest(options.sender, 'rate-limit-3'));
+    const first = await postJsonWithStatus(port, '/transfer/request', createSignedRequest(options.sender, crypto.randomUUID()));
+    const second = await postJsonWithStatus(port, '/transfer/request', createSignedRequest(options.sender, crypto.randomUUID()));
+    const blocked = await postJsonWithStatus(port, '/transfer/request', createSignedRequest(options.sender, crypto.randomUUID()));
 
     assert.strictEqual(first.statusCode, 200);
     assert.strictEqual(second.statusCode, 200);
@@ -260,10 +268,10 @@ async function assertPendingTransferLimits(options) {
 
   try {
     const port = await server.start(0);
-    const firstPayload = createSignedRequest(options.sender, 'pending-limit-1');
+    const firstPayload = createSignedRequest(options.sender, crypto.randomUUID());
     const accepted = await postJsonWithStatus(port, '/transfer/request', firstPayload);
     const duplicate = await postJsonWithStatus(port, '/transfer/request', firstPayload);
-    const full = await postJsonWithStatus(port, '/transfer/request', createSignedRequest(options.sender, 'pending-limit-2'));
+    const full = await postJsonWithStatus(port, '/transfer/request', createSignedRequest(options.sender, crypto.randomUUID()));
 
     assert.strictEqual(accepted.statusCode, 200);
     assert.strictEqual(accepted.body.accepted, true);

@@ -26,23 +26,23 @@ SCRATCH = WORKSPACE / "scratch" / "marathon_soak"
 
 VM_CONFIGS = {
     "ubuntu": {
-        "host": os.getenv("VM_UBUNTU_HOST", "192.168.80.128"),
-        "user": os.getenv("VM_USER", "l"),
-        "pass": os.getenv("VM_PASS", "123"),
+        "host": os.getenv("VM_UBUNTU_HOST", ""),
+        "user": os.getenv("VM_USER", ""),
+        "pass": os.getenv("VM_PASS", ""),
         "agent_port": 49152,
         "transfer_port": 49153,
     },
     "centos": {
-        "host": os.getenv("VM_CENTOS_HOST", "192.168.80.130"),
-        "user": os.getenv("VM_USER", "l"),
-        "pass": os.getenv("VM_PASS", "123"),
+        "host": os.getenv("VM_CENTOS_HOST", ""),
+        "user": os.getenv("VM_USER", ""),
+        "pass": os.getenv("VM_PASS", ""),
         "agent_port": 49152,
         "transfer_port": 49153,
     },
     "winvm": {
-        "host": os.getenv("VM_WIN_HOST", "192.168.80.129"),
-        "user": os.getenv("WIN_USER", "31752"),
-        "pass": os.getenv("WIN_PASS", "123"),
+        "host": os.getenv("VM_WIN_HOST", ""),
+        "user": os.getenv("WIN_USER", ""),
+        "pass": os.getenv("WIN_PASS", ""),
         "agent_port": 49152,
         "transfer_port": 49153,
     },
@@ -84,9 +84,15 @@ def ensure_vm_agents():
                 continue
         except Exception:
             pass
+        if not cfg["host"] or not cfg["user"] or not cfg["pass"]:
+            raise RuntimeError(f"Missing VM env vars for {name}: host/user/pass must be provided via environment")
         log(f"Starting agent on {name} ({cfg['host']})...")
         ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        ssh.load_system_host_keys()
+        known_hosts = os.getenv("VM_KNOWN_HOSTS")
+        if known_hosts:
+            ssh.load_host_keys(known_hosts)
+        ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
         ssh.connect(cfg["host"], 22, username=cfg["user"], password=cfg["pass"], timeout=8)
         if name == "winvm":
             ssh.exec_command("powershell -Command \"Get-Process node -ErrorAction SilentlyContinue | Stop-Process -Force\"")

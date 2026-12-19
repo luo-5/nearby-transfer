@@ -1,6 +1,6 @@
 const assert = require('assert');
 const crypto = require('crypto');
-const { Discovery } = require('../src/core/discovery');
+const { Discovery, announcementSigningPayload } = require('../src/core/discovery');
 const { fingerprintFor } = require('../src/core/crypto');
 
 function createKeyPair(type) {
@@ -14,10 +14,20 @@ function deviceIdFor(signingPublicKey) {
   return crypto.createHash('sha256').update(signingPublicKey).digest('hex').slice(0, 16);
 }
 
+function signPayload(payload, privateKeyPem) {
+  const copy = Object.assign({}, payload);
+  copy.signature = crypto.sign(
+    null,
+    Buffer.from(announcementSigningPayload(copy), 'utf8'),
+    crypto.createPrivateKey(privateKeyPem)
+  ).toString('base64');
+  return copy;
+}
+
 function createAnnouncement() {
   const signing = createKeyPair('ed25519');
   const encryption = createKeyPair('x25519');
-  return {
+  const payload = {
     app: 'nearby-transfer',
     protocolVersion: 1,
     type: 'announce',
@@ -29,6 +39,7 @@ function createAnnouncement() {
     fingerprint: fingerprintFor(signing.publicKey),
     timestamp: Date.now()
   };
+  return { payload: signPayload(payload, signing.privateKey), signingPrivateKey: signing.privateKey };
 }
 
 function createDiscovery() {
@@ -44,13 +55,31 @@ function deliver(discovery, payload) {
 
 function main() {
   const discovery = createDiscovery();
-  const accepted = createAnnouncement();
+  const { payload: accepted, signingPrivateKey } = createAnnouncement();
   let peerEvents = 0;
   discovery.on('peer', () => { peerEvents += 1; });
 
   deliver(discovery, accepted);
   assert.strictEqual(peerEvents, 1);
   assert.deepStrictEqual(discovery.getPeer(accepted.deviceId).port, accepted.port);
+
+  // MITM attack: attacker replaces encryptionPublicKey while keeping deviceId/fingerprint/signature
+  const attackerEnc = createKeyPair('x25519');
+  const mitm = Object.assign({}, accepted, { encryptionPublicKey: attackerEnc.publicKey });
+  deliver(discovery, mitm);
+  assert.strictEqual(peerEvents, 1);
+  assert.strictEqual(discovery.getPeer(accepted.deviceId).encryptionPublicKey, accepted.encryptionPublicKey);
+
+  // Replay attack: stale timestamp=0 even with valid signature must be rejected
+  const stale = signPayload(Object.assign({}, accepted, { timestamp: 0 }), signingPrivateKey);
+  deliver(discovery, stale);
+  assert.strictEqual(peerEvents, 1);
+
+  // Unsigned payload must be rejected
+  const unsigned = Object.assign({}, accepted);
+  delete unsigned.signature;
+  deliver(discovery, unsigned);
+  assert.strictEqual(peerEvents, 1);
 
   const x25519SigningKey = accepted.encryptionPublicKey;
   const wrongSigningKeyType = Object.assign({}, accepted, {

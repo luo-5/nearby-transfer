@@ -23,6 +23,8 @@ const { DATABASE_FILE } = require('./trusted-peer-store');
 const PAIRING_SESSION_TTL_MS = 5 * 60 * 1000;
 const MAX_CLOCK_SKEW_MS = 30 * 1000;
 const MAX_ACTIVE_SESSIONS = 32;
+const TERMINAL_RETENTION_MS = 24 * 60 * 60 * 1000;
+const MAX_TERMINAL_SESSIONS = 200;
 
 const SESSION_STATUS = Object.freeze({
   AWAITING_REMOTE_OFFER: 'awaiting-remote-offer',
@@ -47,6 +49,7 @@ class PairingSessionStore {
 
   startOutgoing({ localDevice, localPrivateKey, capabilities = [], now = Date.now() }) {
     this._expireSessions(now);
+    this._pruneTerminalSessions(now);
     this._assertCapacity();
     const offer = createPairingOffer({ device: localDevice, capabilities, issuedAt: now });
     const signature = signPairingOffer(offer, localPrivateKey);
@@ -68,6 +71,7 @@ class PairingSessionStore {
 
   receiveIncomingOffer({ offer, signature, localDevice, now = Date.now() }) {
     this._expireSessions(now);
+    this._pruneTerminalSessions(now);
     assertFreshVerifiedOffer(offer, signature, now);
     const localIdentity = assertValidPublicIdentity(localDevice);
     const session = this.get(offer.pairingId, { includeTerminal: true });
@@ -244,7 +248,7 @@ class PairingSessionStore {
     });
     this.database.prepare(`
       UPDATE pairing_sessions
-      SET status = ?, completed_at = ?, updated_at = ?
+      SET status = ?, pairing_code = NULL, completed_at = ?, updated_at = ?
       WHERE pairing_id = ?
     `).run(SESSION_STATUS.COMPLETED, now, now, pairingId);
     return peer;
@@ -257,7 +261,7 @@ class PairingSessionStore {
     }
     this.database.prepare(`
       UPDATE pairing_sessions
-      SET status = ?, cancellation_reason = ?, updated_at = ?
+      SET status = ?, pairing_code = NULL, cancellation_reason = ?, updated_at = ?
       WHERE pairing_id = ?
     `).run(SESSION_STATUS.CANCELLED, normalizeReason(reason), now, pairingId);
     return true;
@@ -274,6 +278,7 @@ class PairingSessionStore {
 
   listActive(now = Date.now()) {
     this._expireSessions(now);
+    this._pruneTerminalSessions(now);
     return this.database.prepare(`
       SELECT * FROM pairing_sessions
       WHERE status NOT IN ('completed', 'cancelled', 'expired')
@@ -307,13 +312,31 @@ class PairingSessionStore {
   _expireSessions(now) {
     this.database.prepare(`
       UPDATE pairing_sessions
-      SET status = ?, updated_at = ?
+      SET status = ?, pairing_code = NULL, updated_at = ?
       WHERE status NOT IN ('completed', 'cancelled', 'expired') AND expires_at <= ?
     `).run(SESSION_STATUS.EXPIRED, now, now);
   }
 
+  _pruneTerminalSessions(now) {
+    this.database.prepare(`
+      DELETE FROM pairing_sessions
+      WHERE status IN ('completed', 'cancelled', 'expired') AND updated_at <= ?
+    `).run(now - TERMINAL_RETENTION_MS);
+    this.database.prepare(`
+      DELETE FROM pairing_sessions
+      WHERE status IN ('completed', 'cancelled', 'expired')
+        AND pairing_id NOT IN (
+          SELECT pairing_id FROM pairing_sessions
+          WHERE status IN ('completed', 'cancelled', 'expired')
+          ORDER BY updated_at DESC
+          LIMIT ?
+        )
+    `).run(MAX_TERMINAL_SESSIONS);
+  }
+
   _setStatus(pairingId, status, now) {
-    this.database.prepare('UPDATE pairing_sessions SET status = ?, updated_at = ? WHERE pairing_id = ?')
+    const clearCode = isTerminal(status) ? ', pairing_code = NULL' : '';
+    this.database.prepare(`UPDATE pairing_sessions SET status = ?${clearCode}, updated_at = ? WHERE pairing_id = ?`)
       .run(status, now, pairingId);
   }
 

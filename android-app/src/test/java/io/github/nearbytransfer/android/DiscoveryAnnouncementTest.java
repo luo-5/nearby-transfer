@@ -13,6 +13,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 
 public class DiscoveryAnnouncementTest {
+    private static String signingPrivateKey;
     private static String signingPublicKey;
     private static String encryptionPublicKey;
 
@@ -20,6 +21,7 @@ public class DiscoveryAnnouncementTest {
     public static void createKeys() throws Exception {
         KeyPair signing = CryptoUtil.generateEd25519KeyPair();
         KeyPair encryption = CryptoUtil.generateX25519KeyPair();
+        signingPrivateKey = CryptoUtil.toPrivatePem(signing.getPrivate());
         signingPublicKey = CryptoUtil.toPublicPem(signing.getPublic());
         encryptionPublicKey = CryptoUtil.toPublicPem(encryption.getPublic());
     }
@@ -81,18 +83,43 @@ public class DiscoveryAnnouncementTest {
         assertNull(parse(bytes(oversized), "local-device"));
     }
 
+    @Test
+    public void rejectsTamperedEncryptionKeyUnsignedAndStaleReplay() throws Exception {
+        KeyPair attackerEncryption = CryptoUtil.generateX25519KeyPair();
+        JSONObject mitm = validPayload();
+        mitm.put("encryptionPublicKey", CryptoUtil.toPublicPem(attackerEncryption.getPublic()));
+        assertRejected(mitm);
+
+        JSONObject unsigned = validPayload();
+        unsigned.remove("signature");
+        assertRejected(unsigned);
+
+        JSONObject stale = signedPayload(1234L - DiscoveryAnnouncement.MAX_CLOCK_SKEW_MS - 1L);
+        assertRejected(stale);
+    }
+
     private static JSONObject validPayload() throws Exception {
+        return signedPayload(1234L);
+    }
+
+    private static JSONObject signedPayload(long timestamp) throws Exception {
         JSONObject payload = new JSONObject();
         payload.put("app", "nearby-transfer");
         payload.put("protocolVersion", 1);
         payload.put("type", "announce");
-        payload.put("deviceId", CryptoUtil.deviceIdFor(signingPublicKey));
+        String deviceId = CryptoUtil.deviceIdFor(signingPublicKey);
+        String fingerprint = CryptoUtil.fingerprintFor(signingPublicKey);
+        payload.put("deviceId", deviceId);
         payload.put("deviceName", "Test sender");
         payload.put("port", 47778);
         payload.put("signingPublicKey", signingPublicKey);
         payload.put("encryptionPublicKey", encryptionPublicKey);
-        payload.put("fingerprint", CryptoUtil.fingerprintFor(signingPublicKey));
-        payload.put("timestamp", 1234L);
+        payload.put("fingerprint", fingerprint);
+        payload.put("timestamp", timestamp);
+        payload.put("signature", CryptoUtil.sign(
+            DiscoveryAnnouncement.signingPayload(1, deviceId, "Test sender", 47778, signingPublicKey, encryptionPublicKey, fingerprint, timestamp),
+            signingPrivateKey
+        ));
         return payload;
     }
 

@@ -352,7 +352,8 @@ async function commitPlaintext(record: FileRecord, plaintext: Buffer, config: Wr
 async function openStagingFile(record: FileRecord, config: WriterConfig): Promise<fs.promises.FileHandle> {
   const existing = await lstatIfExists(record.target.stagingPath, config.fsPromises);
   if (!existing) return config.fsPromises.open(record.target.stagingPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-  if (existing.isSymbolicLink() || !existing.isFile()) throw new TypeError(`Receive staging target must be a regular file: ${record.entry.path}`);
+  if (existing.isSymbolicLink()) throw new TypeError(`Receive staging target must not be a symbolic link: ${record.entry.path}`);
+  if (!existing.isFile()) throw new TypeError(`Receive staging target must be a regular file: ${record.entry.path}`);
   return config.fsPromises.open(record.target.stagingPath, fs.constants.O_RDWR);
 }
 

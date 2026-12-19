@@ -69,7 +69,7 @@ async function testDesktopLibraryApiHandlers() {
   const statusRes = handlers.get('v2:library-get-status')();
   assert.strictEqual(statusRes.ok, true);
   assert.strictEqual(statusRes.port, 56578);
-  assert.strictEqual(statusRes.webDavUrl, 'http://192.168.1.100:56578/webdav/default-share');
+  assert.strictEqual(statusRes.webDavUrl, 'https://192.168.1.100:56578/webdav/default-share');
 
   // Test open-share-directory
   const openRes = await handlers.get('v2:library-open-share-directory')();

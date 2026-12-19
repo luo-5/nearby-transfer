@@ -15,7 +15,7 @@ async function testDiskSpacePrecheck() {
   console.log('     TESTING DISK SPACE PRE-CHECK & MULTI-NIC RELOAD  ');
   console.log('======================================================');
 
-  const tempDir = path.join(os.tmpdir(), 'nearby-disk-precheck-test-' + Date.now());
+  const tempDir = path.join(fs.realpathSync.native(os.tmpdir()), 'nearby-disk-precheck-test-' + Date.now());
   fs.mkdirSync(tempDir, { recursive: true });
 
   const senderDir = path.join(tempDir, 'sender');

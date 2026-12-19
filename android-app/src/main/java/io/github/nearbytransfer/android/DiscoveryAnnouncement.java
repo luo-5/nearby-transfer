@@ -5,9 +5,11 @@ import org.json.JSONObject;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.PublicKey;
+import java.util.Base64;
 
 final class DiscoveryAnnouncement {
     static final int MAX_BYTES = 16 * 1024;
+    static final long MAX_CLOCK_SKEW_MS = 60_000L;
 
     private static final String APP_ID = "nearby-transfer";
     private static final int PROTOCOL_VERSION = 1;
@@ -30,6 +32,28 @@ final class DiscoveryAnnouncement {
         }
     }
 
+    static String signingPayload(
+        int protocolVersion,
+        String deviceId,
+        String deviceName,
+        int port,
+        String signingPublicKey,
+        String encryptionPublicKey,
+        String fingerprint,
+        long timestamp
+    ) {
+        String encodedName = Base64.getEncoder().encodeToString(deviceName.getBytes(StandardCharsets.UTF_8));
+        return "nearby-transfer-v1-announce\n"
+            + protocolVersion + "\n"
+            + deviceId + "\n"
+            + encodedName + "\n"
+            + port + "\n"
+            + signingPublicKey + "\n"
+            + encryptionPublicKey + "\n"
+            + fingerprint + "\n"
+            + timestamp;
+    }
+
     private static PeerDevice parsePayload(JSONObject payload, String host, String localDeviceId, long lastSeen) throws Exception {
         if (!APP_ID.equals(strictString(payload, "app", APP_ID.length())) ||
             strictInteger(payload, "protocolVersion") != PROTOCOL_VERSION ||
@@ -46,8 +70,13 @@ final class DiscoveryAnnouncement {
         String signingPublicKey = strictString(payload, "signingPublicKey", MAX_PUBLIC_KEY_LENGTH);
         String encryptionPublicKey = strictString(payload, "encryptionPublicKey", MAX_PUBLIC_KEY_LENGTH);
         String fingerprint = strictString(payload, "fingerprint", MAX_FINGERPRINT_LENGTH);
+        String signature = strictString(payload, "signature", 256);
         int port = strictInteger(payload, "port");
         if (port < 1 || port > 65535) {
+            return null;
+        }
+        long timestamp = strictLong(payload, "timestamp");
+        if (Math.abs(lastSeen - timestamp) > MAX_CLOCK_SKEW_MS) {
             return null;
         }
 
@@ -60,6 +89,11 @@ final class DiscoveryAnnouncement {
         PublicKey encryptionKey = CryptoUtil.readPublicKey(encryptionPublicKey, "X25519");
         if ((!"Ed25519".equalsIgnoreCase(signingKey.getAlgorithm()) && !"EdDSA".equalsIgnoreCase(signingKey.getAlgorithm())) ||
             (!"X25519".equalsIgnoreCase(encryptionKey.getAlgorithm()) && !"XDH".equalsIgnoreCase(encryptionKey.getAlgorithm()))) {
+            return null;
+        }
+
+        String signed = signingPayload(PROTOCOL_VERSION, deviceId, deviceName, port, signingPublicKey, encryptionPublicKey, fingerprint, timestamp);
+        if (!CryptoUtil.verify(signed, signature, signingPublicKey)) {
             return null;
         }
 
@@ -96,6 +130,18 @@ final class DiscoveryAnnouncement {
             return new BigDecimal(value.toString()).intValueExact();
         } catch (NumberFormatException | ArithmeticException error) {
             throw new IllegalArgumentException("Expected integer field: " + key, error);
+        }
+    }
+
+    private static long strictLong(JSONObject payload, String key) throws Exception {
+        Object value = payload.get(key);
+        if (!(value instanceof Number)) {
+            throw new IllegalArgumentException("Expected numeric field: " + key);
+        }
+        try {
+            return new BigDecimal(value.toString()).longValueExact();
+        } catch (NumberFormatException | ArithmeticException error) {
+            throw new IllegalArgumentException("Expected long field: " + key, error);
         }
     }
 }

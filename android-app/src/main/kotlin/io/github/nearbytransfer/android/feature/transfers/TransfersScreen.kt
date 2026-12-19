@@ -182,8 +182,8 @@ private fun ActiveTransferCard(
                 progress = { transfer.progressFraction },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(8.dp)
-                    .padding(vertical = 8.dp),
+                    .padding(vertical = 8.dp)
+                    .height(8.dp),
                 trackColor = MaterialTheme.colorScheme.surfaceVariant,
             )
             Row(

@@ -10,7 +10,7 @@ contextBridge.exposeInMainWorld('lanTransfer', {
   selectDroppedFile: (file) => ipcRenderer.invoke('select-dropped-file', webUtils.getPathForFile(file)),
   selectDroppedFiles: (files) => ipcRenderer.invoke('select-dropped-files', (files || []).map(f => webUtils.getPathForFile(f)).filter(Boolean)),
   sendSelectedFileToPeer: (deviceId) => ipcRenderer.invoke('send-selected-file-to-peer', deviceId),
-  onBatchProgress: (callback) => ipcRenderer.on('batch-progress', callback),
+  onBatchProgress: (callback) => ipcRenderer.on('batch-progress', (_event, payload) => callback(payload)),
   chooseAndSend: (deviceId) => ipcRenderer.invoke('choose-and-send', deviceId),
   cancelTransfer: (transferId) => ipcRenderer.invoke('cancel-transfer', transferId),
   pauseTransfer: (transferId) => ipcRenderer.invoke('pause-transfer', transferId),
@@ -21,7 +21,9 @@ contextBridge.exposeInMainWorld('lanTransfer', {
   pairing: Object.freeze({
     listDiscoveredPeers: () => ipcRenderer.invoke('v2:list-discovered-peers'),
     listTrustedPeers: () => ipcRenderer.invoke('v2:list-trusted-peers'),
+    listRevokedPeers: () => ipcRenderer.invoke('v2:list-revoked-peers'),
     revokeTrustedPeer: (deviceId) => ipcRenderer.invoke('v2:revoke-trusted-peer', deviceId),
+    deleteTrustedPeer: (deviceId) => ipcRenderer.invoke('v2:delete-trusted-peer', deviceId),
     updateTrustedPeerDisplayName: (deviceId, displayName) =>
       ipcRenderer.invoke('v2:update-trusted-peer-display-name', deviceId, displayName),
     updateTrustedPeerPermissions: (deviceId, permissions) =>

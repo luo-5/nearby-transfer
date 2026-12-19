@@ -54,12 +54,25 @@ function ensureSafeDirectory(directory) {
   return absolute;
 }
 
+function pathOccupied(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return false;
+    return true;
+  }
+}
+
 function uniqueDestinationPath(directory, fileName) {
   const parsed = path.parse(safeFilename(fileName));
   let candidate = path.join(directory, parsed.base);
   let index = 1;
 
-  while (fs.existsSync(candidate)) {
+  while (pathOccupied(candidate)) {
+    if (index > 10000) {
+      throw new Error('Unable to allocate unique destination filename');
+    }
     const suffix = ` (${index})`;
     candidate = path.join(directory, `${parsed.name}${suffix}${parsed.ext}`);
     index += 1;
@@ -106,10 +119,56 @@ function walkDirectory(dirPath, filesList = [], visited = new Set()) {
   return filesList;
 }
 
+async function walkDirectoryAsync(dirPath, { maxFiles = 20000, maxDepth = 32, onSkip } = {}, state = { filesList: [], visited: new Set(), depth: 0 }) {
+  if (state.depth > maxDepth || state.filesList.length >= maxFiles) return state.filesList;
+  let realDir;
+  try {
+    realDir = await fs.promises.realpath(dirPath);
+  } catch (_) {
+    return state.filesList;
+  }
+  if (state.visited.has(realDir)) return state.filesList;
+  state.visited.add(realDir);
+
+  let entries;
+  try {
+    entries = await fs.promises.readdir(dirPath);
+  } catch (_) {
+    return state.filesList;
+  }
+
+  for (const file of entries) {
+    if (state.filesList.length >= maxFiles) break;
+    const fullPath = path.join(dirPath, file);
+    let stat;
+    try {
+      stat = await fs.promises.lstat(fullPath);
+    } catch (_) {
+      if (typeof onSkip === 'function') onSkip(fullPath, 'unreadable');
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      if (typeof onSkip === 'function') onSkip(fullPath, 'symlink');
+      continue;
+    }
+    if (stat.isDirectory()) {
+      await walkDirectoryAsync(fullPath, { maxFiles, maxDepth, onSkip }, {
+        filesList: state.filesList,
+        visited: state.visited,
+        depth: state.depth + 1
+      });
+    } else if (stat.isFile()) {
+      state.filesList.push({ path: fullPath, size: stat.size, name: path.basename(fullPath) });
+    }
+  }
+  return state.filesList;
+}
+
 module.exports = {
   safeFilename,
   ensureSafeDirectory,
   uniqueDestinationPath,
   samePath,
-  walkDirectory
+  walkDirectory,
+  walkDirectoryAsync
 };

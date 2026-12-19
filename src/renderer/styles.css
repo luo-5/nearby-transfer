@@ -854,4 +854,36 @@ dd {
   .protocol-grid {
     gap: 6px;
   }
+}
+
+.transfer-history-controls {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.clear-completed-btn {
+  font-size: 0.8rem;
+  padding: 4px 12px;
+}
+
+.protocol-preview-notice {
+  background: rgba(255, 165, 2, 0.1);
+  border: 1px solid rgba(255, 165, 2, 0.35);
+  border-radius: 12px;
+  color: #fde68a;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+}
+
+.progress-bar.indeterminate > span {
+  width: 35%;
+  animation: nt-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes nt-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
 }

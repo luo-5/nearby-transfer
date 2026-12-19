@@ -175,12 +175,24 @@ export async function createDesktopTransferExecutor(input: ExecutorInput): Promi
 
     const sessionId = crypto.randomBytes(16).toString('base64url');
     const ephemeral = createEphemeralX25519KeyPair();
+    const bootstrapCheckpoint: BootstrapCheckpoint | undefined = config.checkpoint
+      ? {
+          files: config.checkpoint.files.map((f) => ({
+            path: f.path,
+            size: f.size,
+            committedOffset: f.committedOffset,
+            completed: f.completed,
+          })),
+          totalTransferred: config.checkpoint.totalTransferred,
+          nextSequence: config.checkpoint.nextSequence,
+        }
+      : undefined;
     const bootstrap = await bootstrapOutgoingTransfer({
       stream,
       localDevice: config.localDevice,
       remotePeer: trustedPeer,
       manifest: job.manifest,
-      checkpoint: config.checkpoint as unknown as BootstrapCheckpoint,
+      ...(bootstrapCheckpoint !== undefined ? { checkpoint: bootstrapCheckpoint } : {}),
       senderEphemeralPublicKey: ephemeral.publicKeyRaw,
       sessionId,
       clock: config.clock,

@@ -13,7 +13,7 @@ async function runTransferControlsTest() {
   console.log('     TESTING TRANSFER CONTROLS: PAUSE, RESUME, CANCEL ');
   console.log('======================================================');
 
-  const tempDir = path.join(os.tmpdir(), 'nearby-transfer-control-test-' + Date.now());
+  const tempDir = path.join(fs.realpathSync.native(os.tmpdir()), 'nearby-transfer-control-test-' + Date.now());
   fs.mkdirSync(tempDir, { recursive: true });
 
   const senderDir = path.join(tempDir, 'sender');

@@ -208,6 +208,9 @@ public class DiscoveryServiceLifecycleTest {
     }
 
     private static DeviceConfig newTestDevice() throws Exception {
+        java.security.KeyPair signing = CryptoUtil.generateEd25519KeyPair();
+        java.security.KeyPair encryption = CryptoUtil.generateX25519KeyPair();
+        String signingPublicKey = CryptoUtil.toPublicPem(signing.getPublic());
         Constructor<DeviceConfig> constructor = DeviceConfig.class.getDeclaredConstructor(
             String.class,
             String.class,
@@ -219,13 +222,13 @@ public class DiscoveryServiceLifecycleTest {
         );
         constructor.setAccessible(true);
         return constructor.newInstance(
-            "aaaaaaaaaaaaaaaa",
+            CryptoUtil.deviceIdFor(signingPublicKey),
             "Local Device",
-            "fingerprint",
-            "signing-public-key",
-            "signing-private-key",
-            "encryption-public-key",
-            "encryption-private-key"
+            CryptoUtil.fingerprintFor(signingPublicKey),
+            signingPublicKey,
+            CryptoUtil.toPrivatePem(signing.getPrivate()),
+            CryptoUtil.toPublicPem(encryption.getPublic()),
+            CryptoUtil.toPrivatePem(encryption.getPrivate())
         );
     }
 

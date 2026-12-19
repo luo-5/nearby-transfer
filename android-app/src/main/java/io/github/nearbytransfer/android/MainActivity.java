@@ -35,6 +35,7 @@ import io.github.nearbytransfer.android.library.WebDavClient;
 
 import java.io.File;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -42,12 +43,15 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import android.content.BroadcastReceiver;
 import android.content.IntentFilter;
+import androidx.core.content.ContextCompat;
 
 public class MainActivity extends Activity {
     private static final int REQUEST_PICK_FILE = 1001;
@@ -138,10 +142,12 @@ public class MainActivity extends Activity {
     private Button createFolderButton;
     private android.widget.EditText librariesSearchBox;
     private Button librariesSortButton;
-    private String libraryToken = null;
-    private String libraryServerIp = null;
-    private int libraryServerPort = 56578;
-    private String libraryShareId = "default-share";
+    private final Object libraryAuthLock = new Object();
+    private final Set<Runnable> pendingApprovalWakeups = ConcurrentHashMap.newKeySet();
+    private volatile String libraryToken = null;
+    private volatile String libraryServerIp = null;
+    private volatile int libraryServerPort = 56578;
+    private volatile String libraryShareId = "default-share";
     private boolean libraryLoading = false;
     private java.util.concurrent.atomic.AtomicBoolean libraryEventsCancel = new java.util.concurrent.atomic.AtomicBoolean(false);
     private Thread libraryEventsThread = null;
@@ -182,6 +188,11 @@ public class MainActivity extends Activity {
     private final BroadcastReceiver transferActionReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            String token = intent.getStringExtra(io.github.nearbytransfer.android.service.TransferForegroundService.EXTRA_BROADCAST_TOKEN);
+            if (!io.github.nearbytransfer.android.service.TransferForegroundService.BROADCAST_TOKEN.equals(token)) {
+                return;
+            }
             String action = intent.getAction();
             String taskId = intent.getStringExtra(io.github.nearbytransfer.android.service.TransferForegroundService.EXTRA_TASK_ID);
             if (io.github.nearbytransfer.android.service.TransferForegroundService.ACTION_PAUSE_TRANSFER.equals(action)) {
@@ -211,6 +222,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         WebDavClient.initPins(new File(getFilesDir(), "webdav-pins.properties"));
         currentProtocol = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_TRANSFER_PROTOCOL, PROTOCOL_V2);
+        libraryServerPort = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getInt("library_server_port", 56578);
         buildUi();
         restoreSelectedFile(savedInstanceState);
         refreshTrustedPeers();
@@ -220,11 +232,7 @@ public class MainActivity extends Activity {
         filter.addAction(io.github.nearbytransfer.android.service.TransferForegroundService.ACTION_PAUSE_TRANSFER);
         filter.addAction(io.github.nearbytransfer.android.service.TransferForegroundService.ACTION_RESUME_TRANSFER);
         filter.addAction(io.github.nearbytransfer.android.service.TransferForegroundService.ACTION_CANCEL_TRANSFER);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(transferActionReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            registerReceiver(transferActionReceiver, filter);
-        }
+        ContextCompat.registerReceiver(this, transferActionReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
     }
 
     @Override
@@ -288,8 +296,12 @@ public class MainActivity extends Activity {
             transferServer = null;
             discoveryService = null;
             v2PairingController = null;
-        v2IncomingCoordinator = null;
+            v2IncomingCoordinator = null;
         }
+        for (Runnable wakeup : pendingApprovalWakeups) {
+            wakeup.run();
+        }
+        pendingApprovalWakeups.clear();
         stopCoreServices(serverToStop, discoveryToStop, pairingToStop, coordinatorToStop);
         executor.shutdownNow();
         try {
@@ -939,7 +951,7 @@ public class MainActivity extends Activity {
                 V2IncomingTransferCoordinator candidateCoordinator = V2IncomingTransferCoordinator.create(
                     this,
                     localDevice,
-                    request -> CompletableFuture.completedFuture(V2IncomingTransferCoordinator.Approval.ACCEPT),
+                    this::confirmV2IncomingTransfer,
                     new V2IncomingTransferCoordinator.RuntimeHandler() {
                         @Override
                         public V2IncomingTransferCoordinator.PreparedRuntime prepare(
@@ -1121,10 +1133,64 @@ public class MainActivity extends Activity {
         }
     }
 
+    private CompletableFuture<V2IncomingTransferCoordinator.Approval> confirmV2IncomingTransfer(
+        V2IncomingTransferCoordinator.PendingRequest request
+    ) {
+        CompletableFuture<V2IncomingTransferCoordinator.Approval> decision = new CompletableFuture<>();
+        if (activityDestroyed || isFinishing()) {
+            decision.complete(V2IncomingTransferCoordinator.Approval.REJECT);
+            return decision;
+        }
+        Runnable onDestroyReject = () -> decision.complete(V2IncomingTransferCoordinator.Approval.REJECT);
+        pendingApprovalWakeups.add(onDestroyReject);
+        decision.whenComplete((result, err) -> pendingApprovalWakeups.remove(onDestroyReject));
+
+        StringBuilder summary = new StringBuilder();
+        summary.append("发送设备：").append(request.senderDeviceId())
+            .append("\n文件数：").append(request.totalFiles())
+            .append("\n总大小：").append(formatBytes(request.totalBytes()));
+        if (!request.entrySummaries().isEmpty()) {
+            summary.append("\n条目预览：\n");
+            for (String item : request.entrySummaries()) {
+                summary.append("• ").append(item).append("\n");
+            }
+        }
+        runOnUiThreadIfAlive(() -> {
+            if (activityDestroyed || isFinishing()) {
+                decision.complete(V2IncomingTransferCoordinator.Approval.REJECT);
+                return;
+            }
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("接收加密传输吗？")
+                .setMessage(summary.toString().trim())
+                .setPositiveButton(getString(R.string.btn_accept), (d, w) -> decision.complete(V2IncomingTransferCoordinator.Approval.ACCEPT))
+                .setNegativeButton(getString(R.string.btn_reject), (d, w) -> decision.complete(V2IncomingTransferCoordinator.Approval.REJECT))
+                .setOnCancelListener(d -> decision.complete(V2IncomingTransferCoordinator.Approval.REJECT))
+                .create();
+            dialog.setOnDismissListener(d -> {
+                if (!decision.isDone()) {
+                    decision.complete(V2IncomingTransferCoordinator.Approval.REJECT);
+                }
+            });
+            dialog.show();
+        });
+        return decision;
+    }
+
     private boolean confirmIncomingTransfer(IncomingTransfer incoming) {
+        if (activityDestroyed || isFinishing()) {
+            return false;
+        }
         final Object lock = new Object();
         final boolean[] decision = new boolean[] { false };
         final boolean[] answered = new boolean[] { false };
+        final Runnable wakeup = () -> {
+            synchronized (lock) {
+                answered[0] = true;
+                lock.notifyAll();
+            }
+        };
+        pendingApprovalWakeups.add(wakeup);
 
         runOnUiThreadIfAlive(() -> new AlertDialog.Builder(this)
             .setTitle("接收这个文件吗？")
@@ -1140,31 +1206,25 @@ public class MainActivity extends Activity {
                     lock.notifyAll();
                 }
             })
-            .setNegativeButton(getString(R.string.btn_reject), (dialog, which) -> {
-                synchronized (lock) {
-                    answered[0] = true;
-                    lock.notifyAll();
-                }
-            })
-            .setOnCancelListener(dialog -> {
-                synchronized (lock) {
-                    answered[0] = true;
-                    lock.notifyAll();
-                }
-            })
+            .setNegativeButton(getString(R.string.btn_reject), (dialog, which) -> wakeup.run())
+            .setOnCancelListener(dialog -> wakeup.run())
             .show());
 
-        synchronized (lock) {
-            long deadline = System.currentTimeMillis() + 120000;
-            while (!answered[0] && System.currentTimeMillis() < deadline) {
-                try {
-                    lock.wait(1000);
-                } catch (InterruptedException error) {
-                    Thread.currentThread().interrupt();
-                    break;
+        try {
+            synchronized (lock) {
+                long deadline = System.currentTimeMillis() + 120000;
+                while (!answered[0] && !activityDestroyed && System.currentTimeMillis() < deadline) {
+                    try {
+                        lock.wait(1000);
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                 }
+                return decision[0];
             }
-            return decision[0];
+        } finally {
+            pendingApprovalWakeups.remove(wakeup);
         }
     }
 
@@ -1578,9 +1638,11 @@ public class MainActivity extends Activity {
                     });
                     return;
                 }
-                libraryToken = authResult.token;
-                if (!authResult.shares.isEmpty()) {
-                    libraryShareId = authResult.shares.get(0).id;
+                synchronized (libraryAuthLock) {
+                    libraryToken = authResult.token;
+                    if (!authResult.shares.isEmpty()) {
+                        libraryShareId = authResult.shares.get(0).id;
+                    }
                 }
                 List<WebDavClient.WebDavItem> items;
                 try {
@@ -1736,22 +1798,8 @@ public class MainActivity extends Activity {
             refreshLibrariesList(false);
             return;
         }
-        File downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-        File nearbyDir = new File(downloadDir, "Nearby Transfer");
-        if (!nearbyDir.exists()) nearbyDir.mkdirs();
-        File destFile = new File(nearbyDir, item.name);
-
-        try {
-            android.os.StatFs stat = new android.os.StatFs(nearbyDir.getPath());
-            long availableBytes = stat.getAvailableBytes();
-            long neededBytes = item.size + (50 * 1024 * 1024); // 50MB buffer
-            if (item.size > 0 && availableBytes < neededBytes) {
-                String error = "手机存储空间不足 (需要 " + formatBytes(item.size) + "，剩余 " + formatBytes(availableBytes) + ")";
-                Toast.makeText(this, error, Toast.LENGTH_LONG).show();
-                appendLog(error);
-                return;
-            }
-        } catch (Exception ignored) {}
+        String safeName = HttpTransferServer.safeFilename(item.name);
+        SaveTarget target = saveTarget != null ? saveTarget : loadSaveTarget();
 
         transferActive = true;
         currentTransferCanceled.set(false);
@@ -1764,42 +1812,61 @@ public class MainActivity extends Activity {
             cancelTransferButton.setVisibility(View.VISIBLE);
         }
 
-        Toast.makeText(this, "开始下载：" + item.name, Toast.LENGTH_SHORT).show();
-        appendLog("开始从 NAS 下载：" + item.name);
+        Toast.makeText(this, "开始下载：" + safeName, Toast.LENGTH_SHORT).show();
+        appendLog("开始从 NAS 下载：" + safeName);
         progressCard.setVisibility(View.VISIBLE);
         progressTitleText.setText("正在从电脑下载文件");
-        progressDetailText.setText(item.name);
+        progressDetailText.setText(safeName);
         setProgressColor(COLOR_PRIMARY);
-        io.github.nearbytransfer.android.service.TransferForegroundService.startTransfer(this, item.name, "正在从电脑下载文件", 0, "-");
+        io.github.nearbytransfer.android.service.TransferForegroundService.startTransfer(this, safeName, "正在从电脑下载文件", 0, "-");
+
+        String tokenSnapshot;
+        String serverIpSnapshot;
+        int serverPortSnapshot;
+        synchronized (libraryAuthLock) {
+            tokenSnapshot = libraryToken;
+            serverIpSnapshot = libraryServerIp;
+            serverPortSnapshot = libraryServerPort;
+        }
 
         executor.execute(() -> {
+            SaveTarget.PendingSave pendingSave = null;
             try {
-                WebDavClient.downloadFile(
-                    libraryServerIp,
-                    libraryServerPort,
-                    libraryToken,
-                    item.downloadUrl,
-                    destFile,
-                    (transferred, total) -> runOnUiThreadIfAlive(() -> {
-                        int percent = total > 0 ? (int) Math.round((transferred * 100.0) / total) : 0;
-                        transferProgress.setProgress(percent * 10);
-                        progressPercentText.setText(percent + "%");
-                        progressDetailText.setText(item.name + "\n" + formatBytes(transferred) + " / " + formatBytes(total));
-                        io.github.nearbytransfer.android.service.TransferForegroundService.updateProgress(this, item.name, "正在从电脑下载文件", percent, "-");
-                    }),
-                    currentTransferCanceled,
-                    currentTransferPaused
-                );
+                pendingSave = target.prepare(safeName);
+                try (OutputStream out = pendingSave.openOutputStream()) {
+                    WebDavClient.downloadToStream(
+                        serverIpSnapshot,
+                        serverPortSnapshot,
+                        tokenSnapshot,
+                        item.downloadUrl,
+                        out,
+                        (transferred, total) -> runOnUiThreadIfAlive(() -> {
+                            int percent = total > 0 ? (int) Math.round((transferred * 100.0) / total) : 0;
+                            transferProgress.setProgress(percent * 10);
+                            progressPercentText.setText(percent + "%");
+                            progressDetailText.setText(safeName + "\n" + formatBytes(transferred) + " / " + formatBytes(total));
+                            io.github.nearbytransfer.android.service.TransferForegroundService.updateProgress(this, safeName, "正在从电脑下载文件", percent, "-");
+                        }),
+                        currentTransferCanceled,
+                        currentTransferPaused
+                    );
+                }
+                pendingSave.commit();
+                String savedPath = pendingSave.displayPath();
+                pendingSave = null;
                 runOnUiThreadIfAlive(() -> {
                     transferProgress.setProgress(1000);
                     progressPercentText.setText("100%");
                     progressTitleText.setText("下载完成");
                     setProgressColor(COLOR_SUCCESS);
-                    statusText.setText("已下载到：" + destFile.getAbsolutePath());
-                    appendLog("文件已保存至：" + destFile.getAbsolutePath());
-                    Toast.makeText(this, "文件已成功保存到 Download/Nearby Transfer 目录！", Toast.LENGTH_LONG).show();
+                    statusText.setText("已下载到：" + savedPath);
+                    appendLog("文件已保存至：" + savedPath);
+                    Toast.makeText(this, "文件已成功保存：" + savedPath, Toast.LENGTH_LONG).show();
                 });
             } catch (Exception e) {
+                if (pendingSave != null) {
+                    pendingSave.abort();
+                }
                 runOnUiThreadIfAlive(() -> {
                     boolean wasCancelled = currentTransferCanceled.get();
                     progressTitleText.setText(wasCancelled ? "下载已终止" : "下载失败");
@@ -1855,15 +1922,17 @@ public class MainActivity extends Activity {
 
         executor.execute(() -> {
             try {
-                if (libraryToken == null) {
-                    DeviceConfig localDevice = device;
-                    if (localDevice == null || localDevice.signingPrivateKey == null) {
-                        throw new IllegalStateException("设备身份尚未就绪");
+                synchronized (libraryAuthLock) {
+                    if (libraryToken == null) {
+                        DeviceConfig localDevice = device;
+                        if (localDevice == null || localDevice.signingPrivateKey == null) {
+                            throw new IllegalStateException("设备身份尚未就绪");
+                        }
+                        WebDavClient.SessionResult auth = WebDavClient.authenticate(serverIp, libraryServerPort, myDeviceId, localDevice.signingPrivateKey);
+                        if (!auth.ok) throw new IllegalStateException(auth.error);
+                        libraryToken = auth.token;
+                        if (!auth.shares.isEmpty()) libraryShareId = auth.shares.get(0).id;
                     }
-                    WebDavClient.SessionResult auth = WebDavClient.authenticate(serverIp, libraryServerPort, myDeviceId, localDevice.signingPrivateKey);
-                    if (!auth.ok) throw new IllegalStateException(auth.error);
-                    libraryToken = auth.token;
-                    if (!auth.shares.isEmpty()) libraryShareId = auth.shares.get(0).id;
                 }
 
                 try (InputStream in = getContentResolver().openInputStream(file.uri)) {
@@ -1925,21 +1994,24 @@ public class MainActivity extends Activity {
         libraryEventsThread = new Thread(() -> {
             while (!activityDestroyed && !libraryEventsCancel.get() && selectedTab == TAB_LIBRARIES) {
                 String serverIp = libraryServerIp != null ? libraryServerIp : getTargetServerIp();
-                String token = libraryToken;
-                if (token == null) {
-                    try {
-                        String myDeviceId = getDeviceIdOrNull();
-                        DeviceConfig localDevice = device;
-                        if (myDeviceId == null || localDevice == null || localDevice.signingPrivateKey == null) {
-                            Thread.sleep(2000);
-                            continue;
-                        }
-                        WebDavClient.SessionResult auth = WebDavClient.authenticate(serverIp, libraryServerPort, myDeviceId, localDevice.signingPrivateKey);
-                        if (auth.ok) {
-                            token = auth.token;
-                            libraryToken = token;
-                        }
-                    } catch (Exception ignored) {}
+                String token;
+                synchronized (libraryAuthLock) {
+                    token = libraryToken;
+                    if (token == null) {
+                        try {
+                            String myDeviceId = getDeviceIdOrNull();
+                            DeviceConfig localDevice = device;
+                            if (myDeviceId == null || localDevice == null || localDevice.signingPrivateKey == null) {
+                                Thread.sleep(2000);
+                                continue;
+                            }
+                            WebDavClient.SessionResult auth = WebDavClient.authenticate(serverIp, libraryServerPort, myDeviceId, localDevice.signingPrivateKey);
+                            if (auth.ok) {
+                                token = auth.token;
+                                libraryToken = token;
+                            }
+                        } catch (Exception ignored) {}
+                    }
                 }
                 if (token != null && !libraryEventsCancel.get()) {
                     WebDavClient.subscribeEvents(serverIp, libraryServerPort, token, new WebDavClient.EventListener() {

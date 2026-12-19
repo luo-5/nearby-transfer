@@ -1,24 +1,34 @@
 /**
  * `nearby-transfer send <file...> --to <device-id|ip>` — send files to a
- * trusted device using the full v2 encrypted transfer protocol.
- *
- * Discovers the target peer via UDP multicast, builds a source manifest,
- * and runs the core's createDesktopTransferExecutor to bootstrap the
- * transfer, derive the session key, and stream AES-256-GCM encrypted chunks.
+ * trusted (paired) device using the v2 encrypted transfer protocol.
  */
 
 import { parseArgs } from 'node:util';
-import { existsSync, statSync } from 'node:fs';
-import { resolve, basename } from 'node:path';
+import { existsSync, lstatSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { Buffer } from 'node:buffer';
 import {
   V2Discovery,
+  JsonTrustStore,
   buildTransferSourceManifest,
   createDesktopTransferExecutor,
   JOB_DIRECTION,
   JOB_STATUS,
+  SOURCE_MAPPING_STATUS,
   type DiscoveredPeerEntry,
+  type TransferJob,
+  type OutgoingCheckpoint,
+  type ExecutorDiscoveredPeer,
 } from '@luo-5/core';
-import { loadOrCreateDevice, parseCommonOptions } from '../device.js';
+import { getDataDir, loadOrCreateDevice, parseCommonOptions } from '../device.js';
+
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+function rawEd25519ToPem(raw: Uint8Array): string {
+  const der = Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(raw)]);
+  const b64 = der.toString('base64');
+  return `-----BEGIN PUBLIC KEY-----\n${b64.match(/.{1,64}/g)!.join('\n')}\n-----END PUBLIC KEY-----\n`;
+}
 
 export async function sendCommand(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
@@ -41,30 +51,23 @@ export async function sendCommand(args: string[]): Promise<void> {
   }
 
   const opts = parseCommonOptions(args);
-  const device = loadOrCreateDevice(opts.dataDir);
+  const dataDir = getDataDir(opts.dataDir);
+  const device = loadOrCreateDevice(dataDir);
+  const trustStore = new JsonTrustStore(dataDir);
 
-  // Validate files
   const filePaths = positionals.map((p) => {
     const abs = resolve(p);
     if (!existsSync(abs)) throw new Error(`File not found: ${p}`);
-    const stat = statSync(abs);
-    if (stat.isDirectory()) throw new Error(`Directories not supported yet: ${p} (use individual files)`);
+    const stat = lstatSync(abs);
+    if (stat.isSymbolicLink()) throw new Error(`Symlinks are not supported: ${p}`);
+    if (stat.isDirectory()) throw new Error(`Directories not supported yet: ${p} (use sync --dir)`);
     return abs;
   });
 
   process.stdout.write(`Sending ${filePaths.length} file(s) to ${values.to}...\n`);
-
-  // Build the source manifest (scans files, computes SHA-256)
-  process.stdout.write('Building manifest...\n');
   const sourceManifest = await buildTransferSourceManifest(filePaths);
   const manifest = sourceManifest.manifest;
 
-  for (const file of sourceManifest.files) {
-    process.stdout.write(`  ${file.path} (${formatBytes(file.size)})\n`);
-  }
-  process.stdout.write(`  Total: ${manifest.totalFiles} file(s), ${formatBytes(manifest.totalBytes)}\n\n`);
-
-  // Discover the target device
   const discovery = new V2Discovery({
     device,
     port: 0,
@@ -82,7 +85,7 @@ export async function sendCommand(args: string[]): Promise<void> {
   const timeout = opts.timeout ?? 15000;
   const deadline = Date.now() + timeout;
   while (!targetPeer && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((r) => setTimeout(r, 500));
   }
   discovery.stop();
 
@@ -92,80 +95,100 @@ export async function sendCommand(args: string[]): Promise<void> {
   }
 
   const peer = targetPeer as DiscoveredPeerEntry;
-  process.stdout.write(`Connected to: ${peer.deviceName} (${peer.deviceId})\n`);
-  process.stdout.write(`  Address: ${peer.host}:${peer.port}\n\n`);
+  const trustRecord = await trustStore.get(peer.deviceId);
+  if (!trustRecord) {
+    process.stderr.write(
+      `Error: Device ${peer.deviceName} (${peer.deviceId}) is not trusted yet. Pair it first with "nearby-transfer pair --to ${peer.deviceId}".\n`,
+    );
+    process.exit(1);
+  }
+  const pinnedSigningPem = rawEd25519ToPem(trustRecord.signingPublicKey);
+  if (peer.signingPublicKey && peer.signingPublicKey !== pinnedSigningPem) {
+    process.stderr.write(`Error: Signing key mismatch for trusted peer ${peer.deviceId}. Refusing to connect.\n`);
+    process.exit(1);
+  }
 
-  // Construct the transfer job
   const now = Date.now();
-  const job = {
+  const sources = sourceManifest.files.map((f) => ({ path: f.path, sourcePath: f.sourcePath, size: f.size, sha256: f.sha256 }));
+  const checkpoint: OutgoingCheckpoint = {
+    taskId: manifest.taskId,
+    senderDeviceId: device.deviceId,
+    receiverDeviceId: peer.deviceId,
+    manifestHash: manifest.taskId,
+    files: sources.map((f) => ({ path: f.path, size: f.size, committedOffset: 0, completed: false })),
+    nextSequence: 0,
+    totalTransferred: 0,
+    issuedAt: now,
+  };
+  const job: TransferJob & { sourceMappingStatus: string; progress: { transferredBytes: number } } = {
     taskId: manifest.taskId,
     peerDeviceId: peer.deviceId,
     direction: JOB_DIRECTION.OUTGOING,
     status: JOB_STATUS.TRANSFERRING,
     manifest,
-    sources: sourceManifest.files.map((f) => ({ path: f.path, sourcePath: f.sourcePath, size: f.size, sha256: f.sha256 })),
+    sources,
+    sourceMappingStatus: SOURCE_MAPPING_STATUS.AVAILABLE,
+    progress: { transferredBytes: 0 },
     createdAt: now,
     updatedAt: now,
-    // Extra fields the executor accesses via type casting:
-    localDeviceId: device.deviceId,
-    signingPrivateKey: device.signingPrivateKey,
-    remoteSigningPublicKey: peer.signingPublicKey,
-    remoteEncryptionPublicKey: peer.encryptionPublicKey,
-    peer: { host: peer.host, port: peer.port },
+    errorMessage: null,
+    diagnosticCode: null,
+    files: sources.map((f) => ({ path: f.path, transferredBytes: 0 })),
+    outgoingCheckpoint: checkpoint,
+  };
+
+  const lanPeer: ExecutorDiscoveredPeer = {
+    deviceId: peer.deviceId,
+    deviceName: peer.deviceName,
+    fingerprint: peer.fingerprint,
+    signingPublicKey: pinnedSigningPem,
+    encryptionPublicKey: peer.encryptionPublicKey,
+    host: peer.host,
+    port: peer.port,
   };
 
   const controller = new AbortController();
-  const commitRemoteCheckpoint = () => job; // no-op checkpoint commit for CLI
-  const checkpoint = {
-    files: sourceManifest.files.map((f) => ({ path: f.path, size: f.size, committedOffset: 0, completed: false })),
-    nextSequence: 0,
-    totalTransferred: 0,
-  };
-
-  process.stdout.write('Starting encrypted transfer...\n');
+  process.stdout.write(`Starting encrypted transfer to ${peer.deviceName} (${peer.host}:${peer.port})...\n`);
   try {
     const executor = await createDesktopTransferExecutor({
-      job: job as never,
-      checkpoint: checkpoint as never,
+      job,
+      checkpoint,
       signal: controller.signal,
-      commitRemoteCheckpoint: commitRemoteCheckpoint as never,
+      commitRemoteCheckpoint: (cp) => {
+        job.progress.transferredBytes = cp.totalTransferred;
+        job.updatedAt = Date.now();
+        return cp;
+      },
       localDevice: {
         deviceId: device.deviceId,
         signingPrivateKey: device.signingPrivateKey,
+        signingPublicKey: device.signingPublicKey,
       },
       trustedPeerStore: {
-        getTrustedPeer: () => ({
-          identity: {
-            deviceId: peer.deviceId,
-            signingPublicKey: peer.signingPublicKey,
-            encryptionPublicKey: peer.encryptionPublicKey,
-          },
-          permissions: { transfer: true },
-        }),
+        getTrustedPeer: (id: string) => {
+          if (id !== peer.deviceId) return null;
+          return {
+            identity: {
+              deviceId: peer.deviceId,
+              deviceName: trustRecord.name,
+              fingerprint: peer.fingerprint,
+              signingPublicKey: pinnedSigningPem,
+              encryptionPublicKey: peer.encryptionPublicKey,
+            },
+            permissions: { transfer: true },
+            revokedAt: null,
+          };
+        },
       },
       lanService: {
-        listPeers: () => [peer as never],
+        listPeers: () => [lanPeer],
       },
     });
-
-    executor.done.then(() => {
-      process.stdout.write('\nTransfer completed successfully!\n');
-    }).catch((error: Error) => {
-      process.stderr.write(`\nTransfer failed: ${error.message}\n`);
-      process.exit(1);
-    });
-
     await executor.done;
+    process.stdout.write('\nTransfer completed successfully!\n');
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`Transfer setup failed: ${msg}\n`);
+    process.stderr.write(`Transfer failed: ${msg}\n`);
     process.exit(1);
   }
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }

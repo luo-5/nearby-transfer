@@ -1,5 +1,7 @@
 # Nearby Transfer 全量项目交接文档 (Agent Handover)
 
+> **历史快照警示**：本文档记录的是 `2026-08-29` 提交 `22f9b72` 时的历史状态，部分断言（如“CI 门禁 100% 通过”、“0 error 全工作区 typecheck”、“已附带完整生产级签名与功能”）已过时。最新验证请先运行 `npm ci && npm run build:vendor && npm run check && npm run typecheck && npm test`，安全边界见 `docs/security.md`。
+
 > **文档性质**：面向下一位接手 AI Agent / 核心开发者的权威项目交接与开发指南。  
 > **交接日期**：2026-08-29  
 > **当前 HEAD 提交**：`22f9b72` (基于 `main` 分支)  

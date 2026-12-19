@@ -1,3 +1,4 @@
+(function () {
 'use strict';
 
 const translations = {
@@ -40,7 +41,7 @@ const translations = {
     v2_sessions_help: '请在两台设备上核对安全码；仅在完全一致时点击确认。',
     v2_no_active_sessions: '暂无正在进行的配对会话。',
     v2_trusted_devices: '已信任设备',
-    v2_trusted_help: '已持久化保存公钥的设备，可直接发起传输与文件库免密访问。',
+    v2_trusted_help: '新配对默认不授予任何权限，请按需在对应受信设备卡片上显式开启。',
     v2_no_trusted_devices: '暂无已信任设备。',
     btn_pair: '发起配对',
     btn_confirm: '确认并完成配对',
@@ -123,6 +124,14 @@ const translations = {
     protocol_ftps_scenario: '适用：专业开发者、Linux 终端脚本同步、开发板与 NAS 极速拉取。',
     protocol_ftps_client: '兼容：FileZilla、Total Commander、ES 文件浏览器、lftp',
     protocol_active_badge: '当前生效',
+    clear_completed_transfers: '清除已完成',
+    badge_realtime: '实时',
+    v2_jobs_title: '可恢复传输任务',
+    v2_jobs_intro: '任务状态会持久化（v2 持久化记录预览：当前桌面主发链路仍走 v1 直传，暂不支持从此处唤醒后台续传）。',
+    v2_jobs_empty: '暂无持久化传输任务。',
+    v2_jobs_refresh: '刷新任务',
+    transfers_intro: '实时监控传输进度，支持暂停、继续、终止和定位打开已接收文件。',
+    protocol_preview_notice: '当前实际传输路径：v1 局域网加密直传（下方协议矩阵为实验规划预览，非热切换已上线协议）。',
     lang_toggle_zh: '中文',
     lang_toggle_en: 'English'
   },
@@ -165,7 +174,7 @@ const translations = {
     v2_sessions_help: 'Verify 6-digit security code on both devices; confirm only if identical.',
     v2_no_active_sessions: 'No active pairing sessions.',
     v2_trusted_devices: 'Trusted Devices',
-    v2_trusted_help: 'Paired devices with saved public keys; allows fast transfers & library sync.',
+    v2_trusted_help: 'New pairings grant no permissions by default. Enable permissions explicitly on each trusted device card.',
     v2_no_trusted_devices: 'No trusted devices yet.',
     btn_pair: 'Pair',
     btn_confirm: 'Confirm & Complete Pairing',
@@ -248,6 +257,14 @@ const translations = {
     protocol_ftps_scenario: 'Best for: Developers, Linux terminal sync, devboards and NAS rapid pull.',
     protocol_ftps_client: 'Clients: FileZilla, Total Commander, ES File Explorer, lftp',
     protocol_active_badge: 'Active',
+    clear_completed_transfers: 'Clear Completed',
+    badge_realtime: 'Live',
+    v2_jobs_title: 'Resumable Transfer Jobs',
+    v2_jobs_intro: 'Persisted job history (v2 preview: desktop sending currently uses v1 direct transfer; queued retry is not yet wired to a background scheduler).',
+    v2_jobs_empty: 'No persisted transfer jobs.',
+    v2_jobs_refresh: 'Refresh Jobs',
+    transfers_intro: 'Monitor live transfer progress with pause, resume, cancel, and open-folder controls.',
+    protocol_preview_notice: 'Active transport path: v1 LAN encrypted direct transfer (the matrix below is an experimental roadmap preview).',
     lang_toggle_zh: '中文',
     lang_toggle_en: 'English'
   }
@@ -343,3 +360,4 @@ if (typeof module !== 'undefined') {
     getCurrentLanguage
   };
 }
+})();

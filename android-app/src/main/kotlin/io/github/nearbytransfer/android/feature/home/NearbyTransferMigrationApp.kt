@@ -5,6 +5,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -56,10 +62,16 @@ fun NearbyTransferMigrationApp(
         bottomBar = {
             NavigationBar {
                 destinations.forEach { destination ->
+                    val icon = when (destination) {
+                        MigrationDestination.DEVICES -> Icons.Default.Phone
+                        MigrationDestination.TRANSFERS -> Icons.Default.Share
+                        MigrationDestination.LIBRARIES -> Icons.AutoMirrored.Filled.List
+                        MigrationDestination.SETTINGS -> Icons.Default.Settings
+                    }
                     NavigationBarItem(
                         selected = destination == selectedDestination,
                         onClick = { selectedDestination = destination },
-                        icon = {},
+                        icon = { Icon(imageVector = icon, contentDescription = null) },
                         label = { Text(stringResource(destination.titleRes)) },
                     )
                 }

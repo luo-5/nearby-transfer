@@ -1,26 +1,23 @@
 /**
  * `nearby-transfer receive --dir <directory>` — start a TCP server that
- * receives encrypted file transfers from trusted peers.
- *
- * Uses the core's createTransferReceiver to handle the full v2 protocol:
- * manifest bootstrap, session key derivation, AES-256-GCM chunk decryption,
- * and atomic file publication to the receive directory.
+ * receives encrypted file transfers from trusted peers with connection limits,
+ * dynamic trust lookup, resume persistence, and clean shutdown.
  */
 
 import { parseArgs } from 'node:util';
 import { mkdirSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolve, join } from 'node:path';
 import { createServer, type Socket } from 'node:net';
 import { Buffer } from 'node:buffer';
 import {
   V2Discovery,
   JsonTrustStore,
   createTransferReceiver,
-  type TrustRecord,
 } from '@luo-5/core';
-import { loadOrCreateDevice, parseCommonOptions } from '../device.js';
+import { getDataDir, loadOrCreateDevice, parseCommonOptions } from '../device.js';
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const MAX_ACTIVE_CONNECTIONS = 16;
 
 function rawEd25519ToPem(raw: Uint8Array): string {
   if (raw.length !== 32) throw new Error('Ed25519 public key must be 32 bytes');
@@ -49,33 +46,45 @@ export async function receiveCommand(args: string[]): Promise<void> {
   const receiveDir = resolve(values.dir);
   mkdirSync(receiveDir, { recursive: true });
 
-  const device = loadOrCreateDevice(opts.dataDir);
-  const dataDir = opts.dataDir ?? undefined;
-  const trustStore = new JsonTrustStore(dataDir ?? `${process.env.HOME ?? process.env.USERPROFILE ?? '.'}/.nearby-transfer`);
+  const dataDir = getDataDir(opts.dataDir);
+  const device = loadOrCreateDevice(dataDir);
+  const trustStore = new JsonTrustStore(dataDir);
+  const resumeStateDir = join(dataDir, 'resume-state');
 
-  // Pre-load trusted peers into a Map for synchronous lookup
-  const trustedPeers = await trustStore.load();
-  const peerMap = new Map<string, { signingPublicKey: string; deviceName?: string }>();
-  for (const peer of trustedPeers) {
-    peerMap.set(peer.deviceId, {
-      signingPublicKey: rawEd25519ToPem(peer.signingPublicKey),
-      deviceName: peer.name,
-    });
-  }
-
+  const initialPeers = await trustStore.load();
   process.stdout.write(`Receiving files into: ${receiveDir}\n`);
   process.stdout.write(`Device: ${device.deviceName} (${device.deviceId})\n`);
   process.stdout.write(`Fingerprint: ${device.fingerprint}\n`);
-  process.stdout.write(`Trusted peers: ${peerMap.size}\n\n`);
+  process.stdout.write(`Trusted peers: ${initialPeers.length}\n\n`);
 
-  // Create the TCP server
+  const activeSockets = new Set<Socket>();
   const server = createServer(async (socket: Socket) => {
+    if (activeSockets.size >= MAX_ACTIVE_CONNECTIONS) {
+      socket.destroy();
+      return;
+    }
+    activeSockets.add(socket);
+    socket.once('close', () => activeSockets.delete(socket));
+
     const remoteAddr = `${socket.remoteAddress}:${socket.remotePort}`;
     process.stdout.write(`\n[connect] ${remoteAddr}\n`);
+
+    // Refresh trust records dynamically on each incoming connection so newly paired
+    // or revoked peers take effect without restarting the daemon.
+    const latestPeers = await trustStore.load().catch(() => []);
+    const peerMap = new Map<string, { signingPublicKey: string; deviceName?: string }>();
+    for (const peer of latestPeers) {
+      peerMap.set(peer.deviceId, {
+        signingPublicKey: rawEd25519ToPem(peer.signingPublicKey),
+        deviceName: peer.name,
+      });
+    }
+
     try {
       const receiver = await createTransferReceiver({
         socket,
         receiveDir,
+        resumeStateDir,
         localDeviceId: device.deviceId,
         localSigningPrivateKey: device.signingPrivateKey,
         localEncryptionPrivateKey: device.encryptionPrivateKey,
@@ -99,12 +108,11 @@ export async function receiveCommand(args: string[]): Promise<void> {
   });
 
   const listenPort = opts.port ?? 0;
-  await new Promise<void>((resolve) => {
-    server.listen(listenPort, '0.0.0.0', () => resolve());
+  await new Promise<void>((resolveListen) => {
+    server.listen(listenPort, '0.0.0.0', () => resolveListen());
   });
   const actualPort = (server.address() as { port: number }).port;
 
-  // Start discovery so other devices can find us
   const discovery = new V2Discovery({
     device,
     port: actualPort,
@@ -122,12 +130,14 @@ export async function receiveCommand(args: string[]): Promise<void> {
   process.stdout.write(`Listening on port ${actualPort}...\n`);
   process.stdout.write('Waiting for incoming transfers (Ctrl+C to stop)\n\n');
 
-  process.on('SIGINT', () => {
-    process.stdout.write('\nStopping...\n');
-    discovery.stop();
-    server.close();
-    process.exit(0);
+  await new Promise<void>((resolveStop) => {
+    const shutdown = () => {
+      process.stdout.write('\nStopping...\n');
+      discovery.stop();
+      for (const s of activeSockets) s.destroy();
+      server.close(() => resolveStop());
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
   });
-
-  await new Promise<void>(() => {});
 }
