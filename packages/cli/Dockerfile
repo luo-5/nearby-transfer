@@ -6,7 +6,7 @@ COPY packages/cli/package.json packages/cli/
 RUN npm ci --workspace @luo-5/core --workspace @luo-5/cli
 COPY packages/core/ packages/core/
 COPY packages/cli/ packages/cli/
-RUN npm run build --workspace @luo-5/core
+RUN npm run build --workspace @luo-5/core -- --no-dts
 RUN npm run build --workspace @luo-5/cli
 
 FROM node:24-alpine
